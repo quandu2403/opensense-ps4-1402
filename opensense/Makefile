@@ -19,12 +19,20 @@ TARGET  = opensense.elf
 
 all: $(TARGET)
 
-.PHONY: DEBUG debug
+.PHONY: DEBUG debug capscan noout
 DEBUG:
 	$(MAKE) clean
 	$(MAKE) CFLAGS="$(CFLAGS) -DDEBUG" all
 
 debug: DEBUG
+
+capscan:
+	$(MAKE) clean
+	$(MAKE) CFLAGS="$(CFLAGS) -DOS_CAPSCAN" all
+
+noout:
+	$(MAKE) clean
+	$(MAKE) CFLAGS="$(CFLAGS) -DOS_DIAG_NO_OUTPUT" all
 
 main.o: main.c opensense.h
 	$(CC) $(CFLAGS) -o $@ main.c

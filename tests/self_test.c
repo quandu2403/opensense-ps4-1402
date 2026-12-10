@@ -476,13 +476,14 @@ write_cmp_eax_imm32(uint8_t *kbuf, uint32_t imm_off, uint32_t val)
 }
 
 static void
-write_mov_rax_rip_rel(uint8_t *kbuf, uint32_t insn_off, uint32_t target_off)
+write_cmp_qword_rip_rel_zero(uint8_t *kbuf, uint32_t insn_off, uint32_t target_off)
 {
-    int32_t disp = (int32_t)target_off - (int32_t)(insn_off + 7u);
+    int32_t disp = (int32_t)target_off - (int32_t)(insn_off + 8u);
     kbuf[insn_off + 0] = 0x48u;
-    kbuf[insn_off + 1] = 0x8Bu;
-    kbuf[insn_off + 2] = 0x05u; // mov rax, [rip + disp32]
+    kbuf[insn_off + 1] = 0x83u;
+    kbuf[insn_off + 2] = 0x3Du; // cmp qword ptr [rip + disp32], 0
     memcpy(kbuf + insn_off + 3, &disp, 4);
+    kbuf[insn_off + 7] = 0x00u;
 }
 
 static void
@@ -698,19 +699,21 @@ test_kernel_allowlist_and_capacity(uint8_t *kbuf)
     ASSERT_EQ_INT(rep.hits[0].source, 1, "Matched via primary source=1");
     ASSERT_EQ_INT(rep.hits[0].ctx_off, 0x02612550u, "ctx_off == 0x2612550");
     ASSERT_EQ_INT(rep.hits[0].capacity, 22, "Read capacity == 22");
+    ASSERT_EQ_INT(rep.range_ptrs_checked, 0, "Early stop: primary hit skips blind .bss range walk!");
     ASSERT_EQ_INT(read_fake_link_capacity(kbuf, 2), 22, "Read-only scan left capacity unmodified");
 
     // Case B: FW 14.02 simulated .bss shift OUTSIDE 0x2610000..0x2614000 (at 0x2628800),
-    // discovered via bthid .text RIP-relative MOV instruction!
+    // discovered via bthid .text RIP-relative CMP qword ptr [rip+disp32], 0 instruction!
     memset(kbuf + 0x02610000u, 0, 0x20000u);
     memset(kbuf + FAKE_HEAP_CTX_OFF, 0, 0x20000u);
     populate_fake_bthid_link(kbuf, 0x02628800u, 3, test_mac, SONY_VID, DUALSENSE_PID, 22u);
-    write_mov_rax_rip_rel(kbuf, 0x5B2000u, 0x02628800u);
+    write_cmp_qword_rip_rel_zero(kbuf, 0x5B2000u, 0x02628800u);
 
-    ASSERT_EQ_INT(os_cap_scan(test_mac, &rep), 0, "os_cap_scan RIP-relative succeeds");
+    ASSERT_EQ_INT(os_cap_scan(test_mac, &rep), 0, "os_cap_scan RIP-relative CMP succeeds");
     ASSERT_EQ_INT(rep.hit_count, 1, "Found shifted bthid context via .text RIP-rel");
     ASSERT_EQ_INT(rep.hits[0].source, 2, "Matched via RIP-relative source=2");
     ASSERT_EQ_INT(rep.hits[0].ctx_off, 0x02628800u, "Discovered shifted ctx_off == 0x2628800");
+    ASSERT_EQ_INT(rep.range_ptrs_checked, 0, "Early stop: RIP-rel hit skips blind .bss range walk!");
     ASSERT_EQ_INT(read_fake_link_capacity(kbuf, 3), 22, "Read-only scan left capacity at 22");
 
     printf("[4/5] Testing Ring-0 Guarded Capacity Patch (22 -> 78) and Restore (78 -> 22)...\n");
@@ -827,6 +830,23 @@ test_daemon_integration(uint8_t *kbuf)
         }
         for (int p = 0; p < 4; p++)
             ASSERT_TRUE(seen_led[p], "Player indicator LED pattern matched P1..P4");
+
+        // Test 0x802F3707 capacity-rejection fail-safe on SEND_REPORT -> must immediately
+        // lock out further output sends while keeping input streaming alive!
+        {
+            int before_sends;
+            s_force_send_ioctl_rc = (long)(int32_t)0x802F3707u;
+            os_test_vpad_set_remote(0, 99, 99, 10, 20, 30);
+            s_mock_now_us += 30000ull;
+            os_test_bt_tick_rumble(s_mock_now_us); // triggers 0x802F3707 -> disables output on P1
+            before_sends = s_sent_output_count;
+            s_force_send_ioctl_rc = 0;
+            os_test_vpad_set_remote(0, 120, 120, 30, 20, 10);
+            s_mock_now_us += 30000ull;
+            os_bt_send_rumble_slot(0, 120, 120, NULL);
+            ASSERT_EQ_INT(s_sent_output_count, before_sends,
+                "0x802F3707 fail-safe stops sending 78B output reports on affected pad");
+        }
 
         // Test P2 walking out of range (> 1.5s quiet) -> enters away grace while keeping P2 vpad open,
         // then reconnects (0x18 resets kernel cap to 22 -> re-patched to 78!)

@@ -450,7 +450,21 @@ dynamic_scan(uint64_t base, OsPatchRequest *req)
  * Every byte scanned lies inside [AOB_SCAN_START .. AOB_SCAN_END], which is already
  * known-readable .text, and every discovered target_off is a genuine bthid global.
  */
-#define MAX_RIP_CANDS 32
+#define MAX_RIP_CANDS 64
+
+static void
+add_rip_cand(uint32_t t_off, uint32_t out[MAX_RIP_CANDS], int *count)
+{
+    if ((t_off & 7u) != 0 || t_off == BTHID_CTX_PRIMARY_OFF)
+        return;
+    for (int i = 0; i < *count; i++)
+    {
+        if (out[i] == t_off)
+            return;
+    }
+    if (*count < MAX_RIP_CANDS)
+        out[(*count)++] = t_off;
+}
 
 static int
 collect_bthid_rip_globals(uint64_t base, uint32_t anchor_off, uint32_t out[MAX_RIP_CANDS])
@@ -461,42 +475,34 @@ collect_bthid_rip_globals(uint64_t base, uint32_t anchor_off, uint32_t out[MAX_R
     if (anchor_off < AOB_SCAN_START || anchor_off >= AOB_SCAN_END)
         return 0;
 
-    w_start = (anchor_off > AOB_SCAN_START + 0x18000u) ? (anchor_off - 0x18000u) : AOB_SCAN_START;
-    w_end = (anchor_off + 0x18000u < AOB_SCAN_END) ? (anchor_off + 0x18000u) : AOB_SCAN_END;
+    // first scan tight +-128 KB around the allowlist anchor so closest bthid globals rank first
+    w_start = (anchor_off > AOB_SCAN_START + 0x20000u) ? (anchor_off - 0x20000u) : AOB_SCAN_START;
+    w_end = (anchor_off + 0x20000u < AOB_SCAN_END) ? (anchor_off + 0x20000u) : AOB_SCAN_END;
 
-    for (uint32_t off = w_start; off + 7u <= w_end; off++)
+    for (uint32_t off = w_start; off + 8u <= w_end; off++)
     {
         const uint8_t *p = (const uint8_t *)(uintptr_t)(base + off);
         int32_t disp;
         int64_t target;
-        uint32_t t_off;
-        bool dup = false;
 
-        // REX.W (0x48 or 0x4C), MOV r64, r/m64 (0x8B), ModR/M [RIP + disp32] ((modrm & 0xC7) == 0x05)
-        if ((p[0] & 0xFBu) != 0x48u || p[1] != 0x8Bu || (p[2] & 0xC7u) != 0x05u)
-            continue;
-
-        disp = (int32_t)((uint32_t)p[3] |
-            ((uint32_t)p[4] << 8) |
-            ((uint32_t)p[5] << 16) |
-            ((uint32_t)p[6] << 24));
-        target = (int64_t)(off + 7u) + (int64_t)disp;
-        if (target < (int64_t)BTHID_RIP_DATA_MIN || target > (int64_t)BTHID_RIP_DATA_MAX)
-            continue;
-        t_off = (uint32_t)target;
-        if ((t_off & 7u) != 0 || t_off == BTHID_CTX_PRIMARY_OFF)
-            continue;
-
-        for (int i = 0; i < count; i++)
+        // 1) REX.W MOV/LEA r64, [RIP + disp32]: (48|4C) (8B|8D) modrm([RIP+disp32])
+        if ((p[0] & 0xFBu) == 0x48u && (p[1] == 0x8Bu || p[1] == 0x8Du) && (p[2] & 0xC7u) == 0x05u)
         {
-            if (out[i] == t_off)
-            {
-                dup = true;
-                break;
-            }
+            disp = (int32_t)((uint32_t)p[3] | ((uint32_t)p[4] << 8) |
+                ((uint32_t)p[5] << 16) | ((uint32_t)p[6] << 24));
+            target = (int64_t)(off + 7u) + (int64_t)disp;
+            if (target >= (int64_t)BTHID_RIP_DATA_MIN && target <= (int64_t)BTHID_RIP_DATA_MAX)
+                add_rip_cand((uint32_t)target, out, &count);
         }
-        if (!dup && count < MAX_RIP_CANDS)
-            out[count++] = t_off;
+        // 2) REX.W CMP qword ptr [RIP + disp32], imm8: 48 83 3D disp32 imm8
+        else if (p[0] == 0x48u && p[1] == 0x83u && p[2] == 0x3Du)
+        {
+            disp = (int32_t)((uint32_t)p[3] | ((uint32_t)p[4] << 8) |
+                ((uint32_t)p[5] << 16) | ((uint32_t)p[6] << 24));
+            target = (int64_t)(off + 8u) + (int64_t)disp;
+            if (target >= (int64_t)BTHID_RIP_DATA_MIN && target <= (int64_t)BTHID_RIP_DATA_MAX)
+                add_rip_cand((uint32_t)target, out, &count);
+        }
     }
     return count;
 }
@@ -651,6 +657,17 @@ patch_cb(void *thread, OsPatchArgs *args)
     return 0;
 }
 
+static bool
+has_verified_target_hit(const OsCapScanReport *rep)
+{
+    for (uint32_t i = 0; i < rep->hit_count && i < OS_CAPSCAN_MAX_HITS; i++)
+    {
+        if (rep->hits[i].addr_matched && rep->hits[i].vidpid_matched)
+            return true;
+    }
+    return false;
+}
+
 // 100% READ-ONLY capacity scan callback: never writes a single byte to kernel memory
 static int
 capscan_cb(void *thread, OsCapScanArgs *args)
@@ -690,6 +707,8 @@ capscan_cb(void *thread, OsCapScanArgs *args)
         rep->primary_ctx_valid = 1u;
         ctx_already_seen(primary_ctx, seen_ctx, &n_seen, 96);
         inspect_ctx_readonly(base, BTHID_CTX_PRIMARY_OFF, primary_ctx, 1u, rep);
+        if (has_verified_target_hit(rep))
+            return 0;
     }
 
     // 2. RIP-relative globals referenced directly by bthid .text
@@ -702,9 +721,11 @@ capscan_cb(void *thread, OsCapScanArgs *args)
         if (ctx_already_seen(ctx, seen_ctx, &n_seen, 96))
             continue;
         inspect_ctx_readonly(base, rip_cands[i], ctx, 2u, rep);
+        if (has_verified_target_hit(rep))
+            return 0;
     }
 
-    // 3. Configured neighborhood scan: base + 0x2610000..0x2614000
+    // 3a. Fallback pass A: page-aligned (>= 4 KB UMA large malloc) pointers in 0x2610000..0x2614000
     for (uint32_t cand = BTHID_CTX_SCAN_START; cand <= BTHID_CTX_SCAN_END; cand += 8u)
     {
         uint64_t ctx;
@@ -712,12 +733,32 @@ capscan_cb(void *thread, OsCapScanArgs *args)
         if (cand == BTHID_CTX_PRIMARY_OFF)
             continue;
         ctx = *(const volatile uint64_t *)(uintptr_t)(base + cand);
-        if (!is_valid_heap_kptr(ctx, base))
+        if (!is_valid_heap_kptr(ctx, base) || (ctx & 0xFFFu) != 0)
             continue;
         rep->range_ptrs_checked++;
         if (ctx_already_seen(ctx, seen_ctx, &n_seen, 96))
             continue;
         inspect_ctx_readonly(base, cand, ctx, 3u, rep);
+        if (has_verified_target_hit(rep))
+            return 0;
+    }
+
+    // 3b. Fallback pass B: remaining 8-byte aligned pointers in 0x2610000..0x2614000
+    for (uint32_t cand = BTHID_CTX_SCAN_START; cand <= BTHID_CTX_SCAN_END; cand += 8u)
+    {
+        uint64_t ctx;
+
+        if (cand == BTHID_CTX_PRIMARY_OFF)
+            continue;
+        ctx = *(const volatile uint64_t *)(uintptr_t)(base + cand);
+        if (!is_valid_heap_kptr(ctx, base) || (ctx & 0xFFFu) == 0)
+            continue;
+        rep->range_ptrs_checked++;
+        if (ctx_already_seen(ctx, seen_ctx, &n_seen, 96))
+            continue;
+        inspect_ctx_readonly(base, cand, ctx, 3u, rep);
+        if (has_verified_target_hit(rep))
+            return 0;
     }
 
     return 0;
@@ -837,13 +878,30 @@ cappatch_cb(void *thread, OsCapPatchArgs *args)
         }
     }
 
-    // 3. Fallback neighborhood scan [0x2610000 .. 0x2614000]
+    // 3a. Fallback neighborhood scan: page-aligned large allocations first
     for (uint32_t cand = BTHID_CTX_SCAN_START; cand <= BTHID_CTX_SCAN_END; cand += 8u)
     {
         if (cand == BTHID_CTX_PRIMARY_OFF)
             continue;
         ctx = *(const volatile uint64_t *)(uintptr_t)(base + cand);
-        if (!is_valid_heap_kptr(ctx, base))
+        if (!is_valid_heap_kptr(ctx, base) || (ctx & 0xFFFu) != 0)
+            continue;
+        if (ctx_already_seen(ctx, seen_ctx, &n_seen, 64))
+            continue;
+        if (try_patch_ctx_link(base, cand, ctx, r, &rc))
+        {
+            o_cli_exit(flags);
+            return rc;
+        }
+    }
+
+    // 3b. Remaining 8-byte aligned pointers in 0x2610000..0x2614000
+    for (uint32_t cand = BTHID_CTX_SCAN_START; cand <= BTHID_CTX_SCAN_END; cand += 8u)
+    {
+        if (cand == BTHID_CTX_PRIMARY_OFF)
+            continue;
+        ctx = *(const volatile uint64_t *)(uintptr_t)(base + cand);
+        if (!is_valid_heap_kptr(ctx, base) || (ctx & 0xFFFu) == 0)
             continue;
         if (ctx_already_seen(ctx, seen_ctx, &n_seen, 64))
             continue;

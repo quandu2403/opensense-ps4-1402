@@ -46,6 +46,7 @@ typedef struct
     bool ps_pulsed_once;
     bool ps_press_active;
     uint64_t ps_release_us;
+    OrbisPadData last_frame;
 } OsVpadSlot;
 
 static int s_h_mbus;
@@ -76,6 +77,14 @@ ensure_slots_initialized(void)
         s_slots[i].last_ly = 128;
         s_slots[i].last_rx = 128;
         s_slots[i].last_ry = 128;
+        s_slots[i].last_frame.leftStick.x = 128;
+        s_slots[i].last_frame.leftStick.y = 128;
+        s_slots[i].last_frame.rightStick.x = 128;
+        s_slots[i].last_frame.rightStick.y = 128;
+        s_slots[i].last_frame.quat.w = 1.0f;
+        s_slots[i].last_frame.vel.y = 1.0f;
+        s_slots[i].last_frame.connected = 1;
+        s_slots[i].last_frame.count = 1;
     }
     s_slots_ready = true;
 }
@@ -311,6 +320,7 @@ pulse_ps_button_slot(OsVpadSlot *s)
     memset(s->last_touch_id, 0, sizeof(s->last_touch_id));
     memset(s->last_touch_x, 0, sizeof(s->last_touch_x));
     memset(s->last_touch_y, 0, sizeof(s->last_touch_y));
+    s->last_frame = pulse;
     s->last_send_us = pulse.timestamp;
 }
 
@@ -332,18 +342,15 @@ os_vpad_pump(void)
         if (now < s->ps_release_us)
             continue;
 
-        init_pad_frame(&pulse);
-        pulse.buttons = s->last_buttons & ~OS_BUTTON_PS;
-        pulse.leftStick.x = s->last_lx;
-        pulse.leftStick.y = s->last_ly;
-        pulse.rightStick.x = s->last_rx;
-        pulse.rightStick.y = s->last_ry;
-        pulse.analogButtons.l2 = s->last_l2;
-        pulse.analogButtons.r2 = s->last_r2;
+        pulse = s->last_frame;
+        pulse.buttons &= ~OS_BUTTON_PS;
+        pulse.connected = 1;
+        pulse.count = 1;
         pulse.timestamp = now;
         insert_slot(s, &pulse);
         s->ps_press_active = false;
         s->last_buttons = pulse.buttons;
+        s->last_frame = pulse;
         s->last_send_us = now;
     }
 }
@@ -407,6 +414,7 @@ os_vpad_close_slot(int slot)
     s->last_ly = 128;
     s->last_rx = 128;
     s->last_ry = 128;
+    init_pad_frame(&s->last_frame);
 }
 
 void
@@ -524,6 +532,7 @@ os_vpad_send_slot_at(int slot, const void *pad_data, uint64_t now)
         s->last_touch_x[i] = data->touch.touch[i].x;
         s->last_touch_y[i] = data->touch.touch[i].y;
     }
+    s->last_frame = copy;
     s->last_send_us = now;
     return insert_slot(s, &copy);
 }

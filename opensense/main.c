@@ -9,7 +9,6 @@
 #define BT_POLL_TIMEOUT_MS 4
 #define RUMBLE_POLL_US 20000ull       // 50 Hz rumble & lightbar poll
 #define OUTPUT_KEEPALIVE_US 500000ull // 500 ms BT output keep-alive when capacity=78
-#define OUTPUT_REARM_US 500000ull
 #define RUMBLE_STUCK_CUTOFF_US 4000000ull
 #define STATUS_WRITE_INTERVAL_US 30000000ull
 
@@ -113,6 +112,7 @@ typedef struct
     uint8_t last_raw_small;
     uint8_t last_color[3];
     uint8_t stop_retries;
+    uint8_t output_err_streak;
     uint8_t last_notified_bat_state;
     bool connected;
     bool away;
@@ -151,8 +151,13 @@ static bool s_capscan_done;
 static void
 ensure_plugin_dirs(void)
 {
+    static bool s_dirs_created;
+
+    if (s_dirs_created)
+        return;
     os_mkdir(RUN_DIR_PARENT, 0777);
     os_mkdir(RUN_DIR, 0777);
+    s_dirs_created = true;
 }
 
 static void
@@ -551,19 +556,19 @@ handle_report_for_address(uint64_t address, const uint8_t *report, size_t length
     s_st_reports++;
 #endif
 
-    if (!p->connected || p->away || (p->last_input_us && now - p->last_input_us > OUTPUT_REARM_US))
+    if (!p->connected || p->away)
     {
-        bool was_away = p->away;
-
         p->connected = true;
         p->away = false;
         p->away_since_us = 0;
-        p->output_ready = false;
         p->output_force = true;
-        if (was_away)
-            p->cap_patched = false; // re-verify link capacity after wireless reconnect
-        prepare_pad_output_mode(slot, p);
+        if (!p->cap_attempted)
+            prepare_pad_output_mode(slot, p);
         write_status_file(now);
+    }
+    else if (!p->cap_attempted)
+    {
+        prepare_pad_output_mode(slot, p);
     }
 
     p->last_input_us = now;
@@ -780,8 +785,9 @@ os_bt_poll(void)
             for (unsigned i = 0; i < 8; i++)
                 address |= ((uint64_t)buffer[pos + 8 + i]) << (8 * i);
 
-            // fresh link establishment resets kernel link capacity back to 22
-            if (ev_type == 0x18 || ev_type == 0x19)
+            // fresh link establishment (0x18/0x19) or disconnect/drop (0x20)
+            // resets kernel link capacity back to 22 on the next connection
+            if (ev_type == 0x18 || ev_type == 0x19 || ev_type == 0x20)
             {
                 int existing = pad_find_slot(address);
                 if (existing >= 0)
@@ -790,6 +796,7 @@ os_bt_poll(void)
                     s_pads[existing].cap_attempted = false;
                     s_pads[existing].output_ready = false;
                     s_pads[existing].output_force = true;
+                    s_pads[existing].output_err_streak = 0;
                     s_pads[existing].extended_mode = false;
                 }
             }
@@ -905,9 +912,14 @@ os_bt_send_rumble_slot(int slot, uint8_t large, uint8_t small, const uint8_t col
             if (bt_send_output_addr(p->address, out, &raw_rc) == 0)
             {
                 p->output_ready = true;
+                p->output_err_streak = 0;
             }
-            else if ((uint32_t)raw_rc == BT_ERR_CAPACITY_REJECTED)
+            else if ((uint32_t)raw_rc == BT_ERR_CAPACITY_REJECTED ||
+                (uint32_t)(-raw_rc) == BT_ERR_CAPACITY_REJECTED ||
+                ++p->output_err_streak >= 3u)
             {
+                if (p->cap_patched && p->orig_capacity)
+                    os_cap_restore(p->address, p->orig_capacity);
                 p->cap_patched = false;
                 p->output_disabled = true;
                 p->output_force = false;
@@ -947,9 +959,14 @@ os_bt_send_rumble_slot(int slot, uint8_t large, uint8_t small, const uint8_t col
         if (bt_send_output_addr(p->address, out, &raw_rc) == 0)
         {
             p->output_force = false;
+            p->output_err_streak = 0;
         }
-        else if ((uint32_t)raw_rc == BT_ERR_CAPACITY_REJECTED)
+        else if ((uint32_t)raw_rc == BT_ERR_CAPACITY_REJECTED ||
+            (uint32_t)(-raw_rc) == BT_ERR_CAPACITY_REJECTED ||
+            ++p->output_err_streak >= 3u)
         {
+            if (p->cap_patched && p->orig_capacity)
+                os_cap_restore(p->address, p->orig_capacity);
             p->cap_patched = false;
             p->output_disabled = true;
             p->output_force = false;
