@@ -9,11 +9,14 @@ param(
 )
 $bytes = [IO.File]::ReadAllBytes((Resolve-Path $File).Path)
 $c = New-Object System.Net.Sockets.TcpClient
-$c.Connect($Ip, $Port)
-$s = $c.GetStream()
-$s.Write($bytes, 0, $bytes.Length)
-$s.Flush()
-$c.Client.Shutdown([System.Net.Sockets.SocketShutdown]::Send)
-Start-Sleep -Milliseconds 500
-$c.Close()
+try {
+    $c.Connect($Ip, $Port)
+    $s = $c.GetStream()
+    $s.Write($bytes, 0, $bytes.Length)
+    $s.Flush()
+    $c.Client.Shutdown([System.Net.Sockets.SocketShutdown]::Send)
+    Start-Sleep -Milliseconds 500
+} finally {
+    $c.Close()
+}
 "sent $($bytes.Length) bytes to ${Ip}:$Port"

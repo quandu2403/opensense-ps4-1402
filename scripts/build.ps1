@@ -15,8 +15,17 @@ param(
 $ErrorActionPreference = "Stop"
 if (-not $Toolchain) { throw "Set -Toolchain or OO_PS4_TOOLCHAIN to the OpenOrbis PS4 Toolchain folder" }
 $Src = (Resolve-Path $Src).Path
+$Toolchain = (Resolve-Path $Toolchain).Path
+$ExtraCFlags = @($ExtraCFlags | ForEach-Object { $_ -split '\s+' } | Where-Object { $_ -ne '' })
 
-if (-not (Get-Command clang -ErrorAction SilentlyContinue)) { $env:Path = "C:\Program Files\LLVM\bin;$env:Path" }
+if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+    $portableLlvm = Join-Path $PSScriptRoot "..\..\llvm-18\bin"
+    if (Test-Path (Join-Path $portableLlvm "clang.exe")) {
+        $env:Path = "$((Resolve-Path $portableLlvm).Path);$env:Path"
+    } else {
+        $env:Path = "C:\Program Files\LLVM\bin;$env:Path"
+    }
+}
 
 $tc = $Toolchain -replace '\\', '/'
 $cflags = @(
@@ -36,6 +45,7 @@ $units = [ordered]@{
 
 $out = Join-Path $OutRoot "$Tag-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
 New-Item -ItemType Directory -Force $out | Out-Null
+$out = (Resolve-Path $out).Path
 
 function Invoke-Variant([string]$name, [string[]]$extra) {
     $obj = Join-Path $out "obj-$name"
@@ -59,7 +69,8 @@ function Invoke-Variant([string]$name, [string[]]$extra) {
 Invoke-Variant "release" @()
 Invoke-Variant "debug" @("-DDEBUG")
 
-Get-ChildItem $out -Filter *.elf | ForEach-Object {
+$sums = @(Get-ChildItem $out -Filter *.elf | ForEach-Object {
     "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash, $_.Name
-} | Set-Content -Encoding utf8 (Join-Path $out "SHA256SUMS.txt")
+})
+[IO.File]::WriteAllLines((Join-Path $out "SHA256SUMS.txt"), $sums, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Output: $out"

@@ -8,9 +8,9 @@ _start:
     xorl %edi, %edi                // argc = 0
     xorl %esi, %esi                // argv = NULL
     callq main
-    movq %rax, %rdi
-    movq $1, %rax
-    syscall
+    movq %rbp, %rsp                // GoldHEN runs _start on a ScePartyDaemon worker thread;
+    popq %rbp                      // return cleanly instead of SYS_exit (1) which kills host
+    retq
 
 .globl os_syscall
 os_syscall:

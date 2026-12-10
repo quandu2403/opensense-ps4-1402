@@ -1,5 +1,12 @@
 #include "opensense.h"
 #include <string.h>
+
+// Nominal DualSense BMI/ICM IMU scales (when BT feature report 0x05 is skipped on FW 13.x/14.x):
+// Gyro full-scale +-2000 deg/s over signed 16-bit (+-32768 LSB), converted to rad/s
+// Accel full-scale +-4 g over signed 16-bit (8192 LSB/g)
+#define DS_GYRO_SCALE_RAD_S ((2000.0f * 0.01745329252f) / 32768.0f)
+#define DS_ACCEL_SCALE_G (1.0f / 8192.0f)
+
 static const uint32_t s_crc_table[256] =
     {
         0x00000000u, 0x77073096u, 0xee0e612cu, 0x990951bau, 0x076dc419u, 0x706af48fu, 0xe963a535u, 0x9e6495a3u,
@@ -44,8 +51,52 @@ os_ds_crc32(uint8_t prefix, const uint8_t *data, size_t len)
     for (size_t i = 0; i < len; i++)
         crc = (crc >> 8) ^ s_crc_table[(crc ^ data[i]) & 0xFFu];
 
-    crc = ~crc; // final
+    crc = ~crc;
     return crc;
+}
+
+void
+os_ds_state_init(OsDsState *st)
+{
+    if (!st)
+        return;
+    memset(st, 0, sizeof(*st));
+    st->quat[3] = 1.0f;
+    st->battery_pct = 100u;
+}
+
+static inline int16_t
+read_le16s(const uint8_t *p)
+{
+    return (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static inline uint32_t
+read_le32u(const uint8_t *p)
+{
+    return (uint32_t)p[0] |
+        ((uint32_t)p[1] << 8) |
+        ((uint32_t)p[2] << 16) |
+        ((uint32_t)p[3] << 24);
+}
+
+static inline float
+abs_f(float v)
+{
+    return v < 0.0f ? -v : v;
+}
+
+static float
+sqrt_positive(float v)
+{
+    float r;
+
+    if (v <= 0.0f)
+        return 0.0f;
+    r = v > 1.0f ? v : 1.0f;
+    for (unsigned i = 0; i < 10; i++)
+        r = 0.5f * (r + v / r);
+    return r;
 }
 
 static void
@@ -53,52 +104,224 @@ decode_touch(OrbisPadData *pad, const uint8_t *body)
 {
     // body is 76 bytes long, the touch block starts at body[32].
     const uint8_t *t = body + 32;
-    // fingers stores the number of active touches, active touches are packed together.
     uint8_t fingers = 0;
-    uint16_t raw_y;
+    uint16_t raw_x, raw_y, scaled_y;
 
-    // t[0] is contact and id, t[1] is x low, t[2] is x high and y low, t[3] is y high.
-    // bit 7 of the contact byte marks the touch as inactive, the other 7 bits are the finger id.
     if (!(t[0] & 0x80u))
     {
         pad->touch.touch[fingers].finger = t[0] & 0x7Fu;
+        raw_x = (uint16_t)(((uint16_t)(t[2] & 0x0Fu) << 8) | t[1]);
+        pad->touch.touch[fingers].x = raw_x < 1920u ? raw_x : 1919u;
 
-        // x is 12 bits, the lower 8 bits are in t[1], the upper 4 bits are in the lower nibble of t[2].
-        pad->touch.touch[fingers].x =
-            (uint16_t)(((uint16_t)(t[2] & 0x0Fu) << 8) | t[1]);
-
-        // y is 12 bits, the upper 8 bits are in t[3], the lower 4 bits are in the upper nibble of t[2].
         raw_y = (uint16_t)(((uint16_t)t[3] << 4) | (t[2] >> 4));
-
-        // dualshock 4 touch is 942 rows [0..941], dualsense is 1080 rows [0..1079].
-        // scale by 157/180, which equals 942/1080, multiply first then divide last to avoid errors.
-        pad->touch.touch[fingers].y = (uint16_t)(((uint32_t)raw_y * 157u) / 180u);
+        scaled_y = (uint16_t)(((uint32_t)raw_y * 157u) / 180u);
+        pad->touch.touch[fingers].y = scaled_y < 942u ? scaled_y : 941u;
         fingers++;
     }
 
-    // point 1 uses the same 4 byte layout, just shifted by 4 bytes.
     if (!(t[4] & 0x80u))
     {
         pad->touch.touch[fingers].finger = t[4] & 0x7Fu;
+        raw_x = (uint16_t)(((uint16_t)(t[6] & 0x0Fu) << 8) | t[5]);
+        pad->touch.touch[fingers].x = raw_x < 1920u ? raw_x : 1919u;
 
-        // x, the lower 8 bits are in t[5], the upper 4 bits are in the lower nibble of t[6].
-        pad->touch.touch[fingers].x =
-            (uint16_t)(((uint16_t)(t[6] & 0x0Fu) << 8) | t[5]);
-
-        // y, the upper 8 bits are in t[7], the lower 4 bits are in the upper nibble of t[6].
         raw_y = (uint16_t)(((uint16_t)t[7] << 4) | (t[6] >> 4));
-
-        // same dualshock 4 range conversion as point 0.
-        pad->touch.touch[fingers].y = (uint16_t)(((uint32_t)raw_y * 157u) / 180u);
+        scaled_y = (uint16_t)(((uint32_t)raw_y * 157u) / 180u);
+        pad->touch.touch[fingers].y = scaled_y < 942u ? scaled_y : 941u;
         fingers++;
     }
 
-    // the count is the value read by the ps4 virtual pad, unused slots stay zero because the caller uses memset.
     pad->touch.fingers = fingers;
 }
 
+/*
+ * Decode 6-axis IMU (hid-playstation.c offsets: sensor_timestamp @ body[11..14],
+ * gyro[3] @ body[15..20], accel[3] @ body[21..26]) and battery status @ body[52].
+ *
+ * OpenOrbis v0.5.4 OrbisPadData field mapping (Sony ScePadData ABI):
+ *   pad->quat  (offset 0x0C) = orientation quaternion {x, y, z, w}
+ *   pad->vel   (offset 0x1C) = linear acceleration in g
+ *   pad->acell (offset 0x28) = angular velocity in rad/s
+ */
+static void
+decode_extended_imu_and_battery(OsDsState *st, const uint8_t *body,
+    uint64_t now_us, OrbisPadData *pad)
+{
+    int16_t rg[3], ra[3];
+    float ax, ay, az, amag;
+    float gx, gy, gz, omega[3];
+    float dt = 0.0f;
+    uint32_t sensor_ts;
+    uint8_t raw_bat, bat_state;
+
+    // 1. Battery level and charging state (hid-playstation.c DS_STATUS_BATTERY_*)
+    raw_bat = body[52] & 0x0Fu;
+    bat_state = (body[52] >> 4) & 0x0Fu;
+    if (st)
+    {
+        if (bat_state == 2u)
+            st->battery_pct = 100u;
+        else if (raw_bat < 10u)
+            st->battery_pct = (uint8_t)(raw_bat * 10u + 5u);
+        else
+            st->battery_pct = 100u;
+        st->battery_state = bat_state;
+        st->battery_valid = true;
+    }
+
+    // 2. Raw 16-bit signed LE gyroscope and accelerometer readings
+    for (unsigned i = 0; i < 3; i++)
+    {
+        rg[i] = read_le16s(body + 15 + i * 2);
+        ra[i] = read_le16s(body + 21 + i * 2);
+    }
+
+    ax = (float)ra[0] * DS_ACCEL_SCALE_G;
+    ay = (float)ra[1] * DS_ACCEL_SCALE_G;
+    az = (float)ra[2] * DS_ACCEL_SCALE_G;
+    amag = sqrt_positive(ax * ax + ay * ay + az * az);
+
+    // 3. Stationary MEMS gyro zero-rate bias auto-tracking (replaces report 0x05)
+    if (st)
+    {
+        bool still = (rg[0] > -80 && rg[0] < 80) &&
+            (rg[1] > -80 && rg[1] < 80) &&
+            (rg[2] > -80 && rg[2] < 80) &&
+            (amag > 0.90f && amag < 1.10f);
+
+        if (still)
+        {
+            st->stationary_count++;
+            if (st->stationary_count >= 32u)
+            {
+                for (unsigned i = 0; i < 3; i++)
+                    st->gyro_bias[i] = st->gyro_bias[i] * 0.98f + (float)rg[i] * 0.02f;
+            }
+        }
+        else
+        {
+            st->stationary_count = 0;
+        }
+
+        gx = ((float)rg[0] - st->gyro_bias[0]) * DS_GYRO_SCALE_RAD_S;
+        gy = ((float)rg[1] - st->gyro_bias[1]) * DS_GYRO_SCALE_RAD_S;
+        gz = ((float)rg[2] - st->gyro_bias[2]) * DS_GYRO_SCALE_RAD_S;
+
+        if (st->stationary_count >= 32u)
+        {
+            if (abs_f(gx) < 0.004f)
+                gx = 0.0f;
+            if (abs_f(gy) < 0.004f)
+                gy = 0.0f;
+            if (abs_f(gz) < 0.004f)
+                gz = 0.0f;
+        }
+    }
+    else
+    {
+        gx = (float)rg[0] * DS_GYRO_SCALE_RAD_S;
+        gy = (float)rg[1] * DS_GYRO_SCALE_RAD_S;
+        gz = (float)rg[2] * DS_GYRO_SCALE_RAD_S;
+    }
+
+    // Populate ScePadData linear acceleration ('vel') and angular velocity ('acell')
+    pad->vel.x = ax;
+    pad->vel.y = ay;
+    pad->vel.z = az;
+    pad->acell.x = gx;
+    pad->acell.y = gy;
+    pad->acell.z = gz;
+
+    if (!st)
+    {
+        pad->quat.w = 1.0f;
+        return;
+    }
+
+    // 4. Hardware 0.333 us sensor timestamp delta with monotonic host fallback
+    sensor_ts = read_le32u(body + 11);
+    if (st->has_sensor_ts)
+    {
+        uint32_t dts = sensor_ts - st->last_sensor_ts;
+        dt = (float)dts * (1.0f / 3000000.0f);
+    }
+    st->last_sensor_ts = sensor_ts;
+    st->has_sensor_ts = true;
+
+    if ((dt <= 0.0f || dt > 0.1f) && st->last_decode_us != 0 && now_us > st->last_decode_us)
+    {
+        float hdt = (float)(now_us - st->last_decode_us) * 0.000001f;
+        dt = (hdt > 0.0f && hdt <= 0.1f) ? hdt : 0.0f;
+    }
+    else if (dt < 0.0f || dt > 0.1f)
+    {
+        dt = 0.0f;
+    }
+    st->last_decode_us = now_us;
+
+    // 5. Complementary filter quaternion integration
+    omega[0] = gx;
+    omega[1] = gy;
+    omega[2] = gz;
+
+    if (dt > 0.0f)
+    {
+        float qx = st->quat[0];
+        float qy = st->quat[1];
+        float qz = st->quat[2];
+        float qw = st->quat[3];
+        float half, norm;
+
+        if (amag > 0.85f && amag < 1.15f)
+        {
+            float nax = ax / amag;
+            float nay = ay / amag;
+            float naz = az / amag;
+            // world up (0, 1, 0) rotated into body frame: q^* * (0,1,0) * q
+            float pbx = 2.0f * (qx * qy + qw * qz);
+            float pby = 1.0f - 2.0f * (qx * qx + qz * qz);
+            float pbz = 2.0f * (qy * qz - qw * qx);
+
+            omega[0] += 2.0f * (nay * pbz - naz * pby);
+            omega[1] += 2.0f * (naz * pbx - nax * pbz);
+            omega[2] += 2.0f * (nax * pby - nay * pbx);
+        }
+
+        half = 0.5f * dt;
+        st->quat[0] = qx + (qw * omega[0] + qy * omega[2] - qz * omega[1]) * half;
+        st->quat[1] = qy + (qw * omega[1] + qz * omega[0] - qx * omega[2]) * half;
+        st->quat[2] = qz + (qw * omega[2] + qx * omega[1] - qy * omega[0]) * half;
+        st->quat[3] = qw + (-qx * omega[0] - qy * omega[1] - qz * omega[2]) * half;
+
+        norm = sqrt_positive(st->quat[0] * st->quat[0] +
+            st->quat[1] * st->quat[1] +
+            st->quat[2] * st->quat[2] +
+            st->quat[3] * st->quat[3]);
+        if (norm > 0.0001f)
+        {
+            st->quat[0] /= norm;
+            st->quat[1] /= norm;
+            st->quat[2] /= norm;
+            st->quat[3] /= norm;
+        }
+        else
+        {
+            st->quat[0] = 0.0f;
+            st->quat[1] = 0.0f;
+            st->quat[2] = 0.0f;
+            st->quat[3] = 1.0f;
+        }
+    }
+
+    pad->quat.x = st->quat[0];
+    pad->quat.y = st->quat[1];
+    pad->quat.z = st->quat[2];
+    pad->quat.w = st->quat[3];
+}
+
 void
-os_ds_decode(const uint8_t *data, size_t len, OrbisPadData *pad)
+os_ds_decode_ex(OsDsState *st, const uint8_t *data, size_t len,
+    uint64_t now_us, OrbisPadData *pad)
 {
     // nibble 0 thru 7 clockwise.. 8 means nothing pressed
     static const uint32_t dpad_map[9] =
@@ -113,6 +336,8 @@ os_ds_decode(const uint8_t *data, size_t len, OrbisPadData *pad)
             ORBIS_PAD_BUTTON_UP | ORBIS_PAD_BUTTON_LEFT,
             0};
     unsigned direction;
+    bool *combo_flag;
+    static bool s_fallback_combo;
 
     if (!pad)
         return;
@@ -120,6 +345,9 @@ os_ds_decode(const uint8_t *data, size_t len, OrbisPadData *pad)
     if (!data || len < 10)
         return;
     direction = data[7] & 0x0F;
+    if (direction > 8)
+        return;
+
     pad->leftStick.x = data[0];
     pad->leftStick.y = data[1];
     pad->rightStick.x = data[2];
@@ -155,18 +383,50 @@ os_ds_decode(const uint8_t *data, size_t len, OrbisPadData *pad)
         pad->buttons |= OS_BUTTON_PS;
     if (data[9] & 0x02)
         pad->buttons |= ORBIS_PAD_BUTTON_TOUCH_PAD;
-    if ((pad->buttons & (OS_BUTTON_SHARE | ORBIS_PAD_BUTTON_OPTIONS)) ==
-        (OS_BUTTON_SHARE | ORBIS_PAD_BUTTON_OPTIONS))
+
+    combo_flag = st ? &st->share_combo_active : &s_fallback_combo;
+    if (pad->buttons & OS_BUTTON_SHARE)
     {
-        pad->buttons &= ~(OS_BUTTON_SHARE | ORBIS_PAD_BUTTON_OPTIONS);
-        pad->buttons |= ORBIS_PAD_BUTTON_TOUCH_PAD;
+        bool combo = false;
+
+        if (pad->buttons & ORBIS_PAD_BUTTON_OPTIONS)
+        {
+            pad->buttons &= ~(OS_BUTTON_SHARE | ORBIS_PAD_BUTTON_OPTIONS);
+            pad->buttons |= ORBIS_PAD_BUTTON_TOUCH_PAD;
+            combo = true;
+        }
+        else if (pad->buttons & ORBIS_PAD_BUTTON_DOWN)
+        {
+            pad->buttons &= ~(OS_BUTTON_SHARE | ORBIS_PAD_BUTTON_DOWN);
+            pad->buttons |= OS_BUTTON_PS;
+            combo = true;
+        }
+
+        if (combo)
+            *combo_flag = true;
+        else if (*combo_flag)
+            pad->buttons &= ~OS_BUTTON_SHARE;
     }
-    if ((pad->buttons & (OS_BUTTON_SHARE | ORBIS_PAD_BUTTON_DOWN)) ==
-        (OS_BUTTON_SHARE | ORBIS_PAD_BUTTON_DOWN))
+    else
     {
-        pad->buttons &= ~(OS_BUTTON_SHARE | ORBIS_PAD_BUTTON_DOWN);
-        pad->buttons |= OS_BUTTON_PS;
+        *combo_flag = false;
     }
+
     if (len == 76)
+    {
         decode_touch(pad, data);
+        decode_extended_imu_and_battery(st, data, now_us, pad);
+    }
+    else
+    {
+        pad->quat.w = 1.0f;
+        pad->vel.y = 1.0f;
+    }
+}
+
+void
+os_ds_decode(const uint8_t *data, size_t len, OrbisPadData *pad)
+{
+    static OsDsState s_default_state = {.quat = {0.0f, 0.0f, 0.0f, 1.0f}, .battery_pct = 100u};
+    os_ds_decode_ex(&s_default_state, data, len, 0, pad);
 }

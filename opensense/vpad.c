@@ -1,7 +1,9 @@
 #include "opensense.h"
 #include <stdio.h>
 #include <string.h>
+
 #define PS_PULSE_US 120000ull
+
 #ifdef DEBUG
 extern bool s_dbg_vpad_add;
 extern bool s_dbg_insert;
@@ -15,6 +17,7 @@ typedef struct
     uint32_t flags;
     uint32_t reserved;
 } OsVpadParam;
+
 typedef int (*os_pad_init_fn)(void);
 typedef int (*os_pad_mbus_init_fn)(void);
 typedef int (*os_pad_privilege_fn)(int);
@@ -24,6 +27,27 @@ typedef int (*os_pad_insert_fn)(int handle, const void *data);
 typedef int (*os_pad_delete_fn)(int handle);
 typedef int (*os_pad_get_setting_fn)(int handle, void *setting);
 typedef int (*os_mbus_init_fn)(void);
+
+typedef struct
+{
+    int handle;
+    uint64_t last_send_us;
+    uint32_t last_buttons;
+    uint8_t last_lx;
+    uint8_t last_ly;
+    uint8_t last_rx;
+    uint8_t last_ry;
+    uint8_t last_l2;
+    uint8_t last_r2;
+    uint8_t last_touch_fingers;
+    uint8_t last_touch_id[ORBIS_PAD_MAX_TOUCH_NUM];
+    uint16_t last_touch_x[ORBIS_PAD_MAX_TOUCH_NUM];
+    uint16_t last_touch_y[ORBIS_PAD_MAX_TOUCH_NUM];
+    bool ps_pulsed_once;
+    bool ps_press_active;
+    uint64_t ps_release_us;
+} OsVpadSlot;
+
 static int s_h_mbus;
 static int s_h_pad;
 static os_pad_init_fn s_pad_init;
@@ -35,34 +59,116 @@ static os_pad_insert_fn s_pad_insert;
 static os_pad_delete_fn s_pad_delete;
 static os_pad_get_setting_fn s_pad_get_setting;
 static os_mbus_init_fn s_mbus_init;
-static int s_vpad_handle = -1;
-static uint64_t s_last_send_us;
-static uint32_t s_last_buttons;
-static uint8_t s_last_lx;
-static uint8_t s_last_ly;
-static uint8_t s_last_rx;
-static uint8_t s_last_ry;
-static uint8_t s_last_l2;
-static uint8_t s_last_r2;
-static uint8_t s_last_touch_fingers;
-static uint8_t s_last_touch_id[ORBIS_PAD_MAX_TOUCH_NUM];
-static uint16_t s_last_touch_x[ORBIS_PAD_MAX_TOUCH_NUM];
-static uint16_t s_last_touch_y[ORBIS_PAD_MAX_TOUCH_NUM];
-static bool s_ps_pulsed_once;
-static bool s_ps_press_active;
-static uint64_t s_ps_release_us;
 
-/*
- * loads a ps4 system module into the process,
- * then gives back a handle you can pull functions from later
- */
+static OsVpadSlot s_slots[OS_MAX_PADS];
+static bool s_slots_ready;
+
+static void
+ensure_slots_initialized(void)
+{
+    if (s_slots_ready)
+        return;
+    for (int i = 0; i < OS_MAX_PADS; i++)
+    {
+        memset(&s_slots[i], 0, sizeof(s_slots[i]));
+        s_slots[i].handle = -1;
+        s_slots[i].last_lx = 128;
+        s_slots[i].last_ly = 128;
+        s_slots[i].last_rx = 128;
+        s_slots[i].last_ry = 128;
+    }
+    s_slots_ready = true;
+}
+
+#ifdef OS_HOST_TEST
+static int s_mock_next_handle = 0x100;
+static OrbisPadData s_mock_last_inserted[OS_MAX_PADS];
+static uint32_t s_mock_insert_count[OS_MAX_PADS];
+static uint8_t s_mock_remote_setting[OS_MAX_PADS][128];
+
+static int
+mock_pad_add_device(const OsVpadParam *param, int *out_handle)
+{
+    if (!param || param->size != sizeof(OsVpadParam) || !out_handle)
+        return -1;
+    *out_handle = s_mock_next_handle++;
+    return 0;
+}
+
+static int
+mock_pad_set_connection(int handle, int connection)
+{
+    (void)handle;
+    (void)connection;
+    return 0;
+}
+
+static int
+mock_pad_insert(int handle, const void *data)
+{
+    for (int i = 0; i < OS_MAX_PADS; i++)
+    {
+        if (s_slots[i].handle == handle)
+        {
+            memcpy(&s_mock_last_inserted[i], data, sizeof(OrbisPadData));
+            s_mock_insert_count[i]++;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int
+mock_pad_delete(int handle)
+{
+    (void)handle;
+    return 0;
+}
+
+static int
+mock_pad_get_setting(int handle, void *setting)
+{
+    for (int i = 0; i < OS_MAX_PADS; i++)
+    {
+        if (s_slots[i].handle == handle)
+        {
+            memcpy(setting, s_mock_remote_setting[i], 128);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+void
+os_test_vpad_set_remote(int slot, uint8_t large, uint8_t small,
+    uint8_t r, uint8_t g, uint8_t b)
+{
+    if (slot < 0 || slot >= OS_MAX_PADS)
+        return;
+    s_mock_remote_setting[slot][3] = large;
+    s_mock_remote_setting[slot][4] = small;
+    s_mock_remote_setting[slot][5] = r;
+    s_mock_remote_setting[slot][6] = g;
+    s_mock_remote_setting[slot][7] = b;
+}
+
+const OrbisPadData *
+os_test_vpad_last_data(int slot, uint32_t *out_count)
+{
+    if (slot < 0 || slot >= OS_MAX_PADS)
+        return NULL;
+    if (out_count)
+        *out_count = s_mock_insert_count[slot];
+    return &s_mock_last_inserted[slot];
+}
+#endif
+
 static int
 load_prx(const char *name, int *out_handle)
 {
     char path[256];
     int handle = 0;
 
-    // try the full system path first, then the bare module name
     snprintf(path, sizeof(path), "/system/common/lib/%s", name);
     if (os_load_prx(path, &handle) == 0 && handle != 0)
     {
@@ -74,7 +180,6 @@ load_prx(const char *name, int *out_handle)
         *out_handle = handle;
         return 0;
     }
-    // -1 if both paths fail
     dbg("prx load failed %s", name);
     return -1;
 }
@@ -93,13 +198,10 @@ resolve(int handle, const char *symbol)
 static int
 load_mbus(void)
 {
-    // already loaded once? skip it
     if (s_h_mbus)
         return 0;
     if (load_prx("libSceMbus.sprx", &s_h_mbus) != 0)
-    {
         return -1;
-    }
     s_mbus_init = (os_mbus_init_fn)resolve(s_h_mbus, "sceMbusInit");
     if (s_mbus_init)
         s_mbus_init();
@@ -109,17 +211,29 @@ load_mbus(void)
 int
 os_vpad_init(void)
 {
+    ensure_slots_initialized();
+#ifdef OS_HOST_TEST
+    (void)s_h_mbus;
+    (void)s_pad_init;
+    (void)s_pad_mbus_init;
+    (void)s_pad_privilege;
+    (void)s_mbus_init;
+    (void)load_mbus;
+    s_h_pad = 1;
+    s_pad_set_connection = mock_pad_set_connection;
+    s_pad_add_device = mock_pad_add_device;
+    s_pad_insert = mock_pad_insert;
+    s_pad_delete = mock_pad_delete;
+    s_pad_get_setting = mock_pad_get_setting;
+    return 0;
+#else
     if (s_h_pad)
-        return (s_pad_add_device && s_pad_insert) ? 0 : -1; // 0 = good, -1 = export missing
+        return (s_pad_add_device && s_pad_insert) ? 0 : -1;
     if (load_mbus() != 0)
-    {
-        return -1; // mbus needs to be initialized first
-    }
-    if (load_prx("libScePad.sprx", &s_h_pad) != 0)
-    {
         return -1;
-    }
-    // these sce names are long as hell
+    if (load_prx("libScePad.sprx", &s_h_pad) != 0)
+        return -1;
+
     s_pad_init = (os_pad_init_fn)resolve(s_h_pad, "scePadInit");
     s_pad_mbus_init = (os_pad_mbus_init_fn)resolve(s_h_pad, "scePadMbusInit");
     s_pad_privilege = (os_pad_privilege_fn)resolve(s_h_pad, "scePadSetProcessPrivilege");
@@ -128,12 +242,11 @@ os_vpad_init(void)
     s_pad_insert = (os_pad_insert_fn)resolve(s_h_pad, "scePadVirtualDeviceInsertData");
     s_pad_delete = (os_pad_delete_fn)resolve(s_h_pad, "scePadVirtualDeviceDeleteDevice");
     s_pad_get_setting = (os_pad_get_setting_fn)resolve(s_h_pad, "scePadVirtualDeviceGetRemoteSetting");
+
     if (s_pad_init)
         s_pad_init();
     if (s_pad_mbus_init)
         s_pad_mbus_init();
-    // this tells libScePad the process is allowed to use virtual devices,
-    // without it, nothing works
     if (s_pad_privilege)
     {
         int priv_rc = s_pad_privilege(1);
@@ -142,20 +255,19 @@ os_vpad_init(void)
             dbg("vpad privilege rc=%d", priv_rc);
     }
     if (!s_pad_add_device || !s_pad_insert)
-    {
         return -1;
-    }
     return 0;
+#endif
 }
 
 static int
-insert(const OrbisPadData *data)
+insert_slot(OsVpadSlot *s, const OrbisPadData *data)
 {
     int rc;
 
-    if (s_vpad_handle < 0 || !s_pad_insert)
+    if (!s || s->handle < 0 || !s_pad_insert)
         return -1;
-    rc = s_pad_insert(s_vpad_handle, data);
+    rc = s_pad_insert(s->handle, data);
     if (rc != 0)
         DBG_ONCE(s_dbg_insert, "vpad insert rc=%d", rc);
     return rc;
@@ -170,146 +282,226 @@ init_pad_frame(OrbisPadData *pulse)
     pulse->rightStick.x = 128;
     pulse->rightStick.y = 128;
     pulse->quat.w = 1.0f;
-    pulse->acell.y = -1.0f;
+    // OpenOrbis v0.5.4 pad.h swaps names: vel (0x1C) = acceleration (g),
+    // acell (0x28) = angularVelocity (rad/s). Stationary pad has 0 rad/s.
+    pulse->vel.y = 1.0f;
     pulse->connected = 1;
     pulse->count = 1;
 }
 
 static void
-pulse_ps_button(void)
+pulse_ps_button_slot(OsVpadSlot *s)
 {
     OrbisPadData pulse;
 
     init_pad_frame(&pulse);
     pulse.buttons = OS_BUTTON_PS;
     pulse.timestamp = os_time_us();
-    insert(&pulse);
-    s_ps_press_active = true;
-    s_ps_release_us = pulse.timestamp + PS_PULSE_US;
-    s_last_buttons = 0;
-    s_last_send_us = pulse.timestamp;
+    insert_slot(s, &pulse);
+    s->ps_press_active = true;
+    s->ps_release_us = pulse.timestamp + PS_PULSE_US;
+    s->last_buttons = OS_BUTTON_PS;
+    s->last_lx = 128;
+    s->last_ly = 128;
+    s->last_rx = 128;
+    s->last_ry = 128;
+    s->last_l2 = 0;
+    s->last_r2 = 0;
+    s->last_touch_fingers = 0;
+    memset(s->last_touch_id, 0, sizeof(s->last_touch_id));
+    memset(s->last_touch_x, 0, sizeof(s->last_touch_x));
+    memset(s->last_touch_y, 0, sizeof(s->last_touch_y));
+    s->last_send_us = pulse.timestamp;
 }
 
 void
 os_vpad_pump(void)
 {
-    OrbisPadData pulse;
-    uint64_t now;
+    uint64_t now = 0;
 
-    if (!s_ps_press_active)
-        return;
-    now = os_time_us();
-    if (now < s_ps_release_us)
-        return;
-    init_pad_frame(&pulse);
-    pulse.timestamp = now;
-    insert(&pulse);
-    s_ps_press_active = false;
-    s_last_buttons = 0;
-    s_last_send_us = now;
+    ensure_slots_initialized();
+    for (int i = 0; i < OS_MAX_PADS; i++)
+    {
+        OsVpadSlot *s = &s_slots[i];
+        OrbisPadData pulse;
+
+        if (s->handle < 0 || !s->ps_press_active)
+            continue;
+        if (!now)
+            now = os_time_us();
+        if (now < s->ps_release_us)
+            continue;
+
+        init_pad_frame(&pulse);
+        pulse.buttons = s->last_buttons & ~OS_BUTTON_PS;
+        pulse.leftStick.x = s->last_lx;
+        pulse.leftStick.y = s->last_ly;
+        pulse.rightStick.x = s->last_rx;
+        pulse.rightStick.y = s->last_ry;
+        pulse.analogButtons.l2 = s->last_l2;
+        pulse.analogButtons.r2 = s->last_r2;
+        pulse.timestamp = now;
+        insert_slot(s, &pulse);
+        s->ps_press_active = false;
+        s->last_buttons = pulse.buttons;
+        s->last_send_us = now;
+    }
 }
 
 int
-os_vpad_open(void)
+os_vpad_open_slot(int slot)
 {
+    OsVpadSlot *s;
     OsVpadParam param;
     int handle = -1;
     int rc;
 
-    if (s_vpad_handle >= 0)
+    ensure_slots_initialized();
+    if (slot < 0 || slot >= OS_MAX_PADS)
+        return -1;
+    s = &s_slots[slot];
+    if (s->handle >= 0)
         return 0;
     if (os_vpad_init() != 0)
-    {
         return -1;
-    }
-    memset(&param, 0, sizeof(param)); // zero everything
-    param.size = sizeof(param); // size handshake, libScePad wants it
-    param.type = 1; // 1 means dualshock 4
+
+    memset(&param, 0, sizeof(param));
+    param.size = sizeof(param);
+    param.type = 1; // DualShock 4
     rc = s_pad_add_device(&param, &handle);
     if (rc < 0 || handle < 0)
     {
-        DBG_ONCE(s_dbg_vpad_add, "vpad add rc=%d handle=%d", rc, handle);
+        DBG_ONCE(s_dbg_vpad_add, "vpad add slot=%d rc=%d handle=%d", slot, rc, handle);
         return rc < 0 ? rc : -1;
     }
-    s_vpad_handle = handle;
-    // 1 connects and activates the virtual pad
+    s->handle = handle;
     if (s_pad_set_connection)
         s_pad_set_connection(handle, 1);
-    if (!s_ps_pulsed_once)
+    if (!s->ps_pulsed_once)
     {
-        s_ps_pulsed_once = true;
-        pulse_ps_button();
+        s->ps_pulsed_once = true;
+        pulse_ps_button_slot(s);
     }
     return 0;
 }
 
 void
-os_vpad_close(void)
+os_vpad_close_slot(int slot)
 {
-    if (s_vpad_handle < 0) // nothing open, nothing to do
+    OsVpadSlot *s;
+
+    ensure_slots_initialized();
+    if (slot < 0 || slot >= OS_MAX_PADS)
+        return;
+    s = &s_slots[slot];
+    if (s->handle < 0)
         return;
     if (s_pad_set_connection)
-        s_pad_set_connection(s_vpad_handle, 0);
-    // let the pad bus see it disconnect before delete
-    os_usleep(30000); // 30 ms
+        s_pad_set_connection(s->handle, 0);
+    os_usleep(30000);
     if (s_pad_delete)
-        s_pad_delete(s_vpad_handle);
-    s_vpad_handle = -1; // reset
-    s_ps_pulsed_once = false;
-    s_ps_press_active = false;
+        s_pad_delete(s->handle);
+    memset(s, 0, sizeof(*s));
+    s->handle = -1;
+    s->last_lx = 128;
+    s->last_ly = 128;
+    s->last_rx = 128;
+    s->last_ry = 128;
+}
+
+void
+os_vpad_close_all(void)
+{
+    ensure_slots_initialized();
+    for (int i = 0; i < OS_MAX_PADS; i++)
+    {
+        if (s_slots[i].handle >= 0)
+            os_vpad_close_slot(i);
+    }
+}
+
+bool
+os_vpad_is_open_slot(int slot)
+{
+    ensure_slots_initialized();
+    if (slot < 0 || slot >= OS_MAX_PADS)
+        return false;
+    return s_slots[slot].handle >= 0;
 }
 
 static bool
-os_touch_unchanged(const OrbisPadData *data)
+os_touch_unchanged_slot(const OsVpadSlot *s, const OrbisPadData *data)
 {
-    if (data->touch.fingers != s_last_touch_fingers)
+    if (data->touch.fingers != s->last_touch_fingers)
         return false;
     for (unsigned i = 0; i < ORBIS_PAD_MAX_TOUCH_NUM; i++)
     {
-        if (data->touch.touch[i].finger != s_last_touch_id[i] ||
-            data->touch.touch[i].x != s_last_touch_x[i] ||
-            data->touch.touch[i].y != s_last_touch_y[i])
+        if (data->touch.touch[i].finger != s->last_touch_id[i] ||
+            data->touch.touch[i].x != s->last_touch_x[i] ||
+            data->touch.touch[i].y != s->last_touch_y[i])
             return false;
     }
     return true;
 }
 
 int
-os_vpad_send_at(const void *pad_data, uint64_t now)
+os_vpad_send_slot_at(int slot, const void *pad_data, uint64_t now)
 {
     const OrbisPadData *data = pad_data;
+    OsVpadSlot *s;
     OrbisPadData copy;
+    uint32_t eff_buttons;
+    bool has_motion;
 
-    if (!data)
+    ensure_slots_initialized();
+    if (!data || slot < 0 || slot >= OS_MAX_PADS)
         return -1;
-    if (s_vpad_handle < 0 || !s_pad_insert)
+    s = &s_slots[slot];
+    if (s->handle < 0 || !s_pad_insert)
         return -1;
-    // caller timestamp avoids a second clock syscall per report
-    // buttons must match byte for byte, sticks can drift by 1 tick,
-    // triggers by 2, and touch has to be exactly unchanged
-    if (data->buttons == s_last_buttons &&
-        os_abs_diff_u8(data->leftStick.x, s_last_lx) <= 1 &&
-        os_abs_diff_u8(data->leftStick.y, s_last_ly) <= 1 &&
-        os_abs_diff_u8(data->rightStick.x, s_last_rx) <= 1 &&
-        os_abs_diff_u8(data->rightStick.y, s_last_ry) <= 1 &&
-        os_abs_diff_u8(data->analogButtons.l2, s_last_l2) <= 2 &&
-        os_abs_diff_u8(data->analogButtons.r2, s_last_r2) <= 2 &&
-        os_touch_unchanged(data))
+
+    eff_buttons = data->buttons;
+    if (s->ps_press_active)
     {
-        // keep a 20 ms heartbeat even when nothing moved
-        if (now - s_last_send_us < 20000ull)
+        if (now < s->ps_release_us)
+            eff_buttons |= OS_BUTTON_PS;
+        else
+            s->ps_press_active = false;
+    }
+
+    has_motion = (data->acell.x > 0.03f || data->acell.x < -0.03f ||
+        data->acell.y > 0.03f || data->acell.y < -0.03f ||
+        data->acell.z > 0.03f || data->acell.z < -0.03f);
+
+    if (!has_motion &&
+        eff_buttons == s->last_buttons &&
+        os_abs_diff_u8(data->leftStick.x, s->last_lx) <= 1 &&
+        os_abs_diff_u8(data->leftStick.y, s->last_ly) <= 1 &&
+        os_abs_diff_u8(data->rightStick.x, s->last_rx) <= 1 &&
+        os_abs_diff_u8(data->rightStick.y, s->last_ry) <= 1 &&
+        os_abs_diff_u8(data->analogButtons.l2, s->last_l2) <= 2 &&
+        os_abs_diff_u8(data->analogButtons.r2, s->last_r2) <= 2 &&
+        os_touch_unchanged_slot(s, data))
+    {
+        if (now - s->last_send_us < 20000ull)
             return 0;
     }
 
     copy = *data;
+    copy.buttons = eff_buttons;
     copy.connected = 1;
     copy.timestamp = now;
-    // count is the sample count for this packet.
-    // OneFamily sets it to 1 every frame [vpad.c:393], so keep it at 1,
-    // otherwise it just grows until it wraps
     copy.count = 1;
-    copy.quat.w = 1.0f;
-    copy.acell.y = -1.0f;
+    if (copy.quat.x == 0.0f && copy.quat.y == 0.0f &&
+        copy.quat.z == 0.0f && copy.quat.w == 0.0f)
+    {
+        copy.quat.w = 1.0f;
+    }
+    if (copy.vel.x == 0.0f && copy.vel.y == 0.0f && copy.vel.z == 0.0f &&
+        copy.acell.x == 0.0f && copy.acell.y == 0.0f && copy.acell.z == 0.0f)
+    {
+        copy.vel.y = 1.0f;
+    }
     if ((copy.buttons & ORBIS_PAD_BUTTON_TOUCH_PAD) && copy.touch.fingers == 0)
     {
         copy.touch.fingers = 1;
@@ -317,44 +509,44 @@ os_vpad_send_at(const void *pad_data, uint64_t now)
         copy.touch.touch[0].x = 960;
         copy.touch.touch[0].y = 470;
     }
-    s_last_buttons = copy.buttons;
-    s_last_lx = copy.leftStick.x;
-    s_last_ly = copy.leftStick.y;
-    s_last_rx = copy.rightStick.x;
-    s_last_ry = copy.rightStick.y;
-    s_last_l2 = copy.analogButtons.l2;
-    s_last_r2 = copy.analogButtons.r2;
-    s_last_touch_fingers = data->touch.fingers;
+
+    s->last_buttons = copy.buttons;
+    s->last_lx = copy.leftStick.x;
+    s->last_ly = copy.leftStick.y;
+    s->last_rx = copy.rightStick.x;
+    s->last_ry = copy.rightStick.y;
+    s->last_l2 = copy.analogButtons.l2;
+    s->last_r2 = copy.analogButtons.r2;
+    s->last_touch_fingers = data->touch.fingers;
     for (unsigned i = 0; i < ORBIS_PAD_MAX_TOUCH_NUM; i++)
     {
-        s_last_touch_id[i] = data->touch.touch[i].finger;
-        s_last_touch_x[i] = data->touch.touch[i].x;
-        s_last_touch_y[i] = data->touch.touch[i].y;
+        s->last_touch_id[i] = data->touch.touch[i].finger;
+        s->last_touch_x[i] = data->touch.touch[i].x;
+        s->last_touch_y[i] = data->touch.touch[i].y;
     }
-    s_last_send_us = now;
-    return insert(&copy);
-}
-
-bool
-os_vpad_is_open(void)
-{
-    return s_vpad_handle >= 0;
+    s->last_send_us = now;
+    return insert_slot(s, &copy);
 }
 
 int
-os_vpad_get_rumble(uint8_t *large, uint8_t *small, uint8_t color[3])
+os_vpad_get_rumble_slot(int slot, uint8_t *large, uint8_t *small, uint8_t color[3])
 {
     uint8_t setting[128];
+    OsVpadSlot *s;
     int rc;
-    if (!large || !small || !color)
+
+    ensure_slots_initialized();
+    if (!large || !small || !color || slot < 0 || slot >= OS_MAX_PADS)
         return -1;
-    if (s_vpad_handle < 0 || !s_pad_get_setting)
+    s = &s_slots[slot];
+    if (s->handle < 0 || !s_pad_get_setting)
         return -1;
+
     memset(setting, 0, sizeof(setting));
-    rc = s_pad_get_setting(s_vpad_handle, setting);
+    rc = s_pad_get_setting(s->handle, setting);
     if (rc != 0)
     {
-        DBG_ONCE(s_dbg_rumble, "rumble get rc=%d", rc);
+        DBG_ONCE(s_dbg_rumble, "rumble get slot=%d rc=%d", slot, rc);
         return -1;
     }
     *large = setting[3];
@@ -363,4 +555,34 @@ os_vpad_get_rumble(uint8_t *large, uint8_t *small, uint8_t color[3])
     color[1] = setting[6];
     color[2] = setting[7];
     return 0;
+}
+
+int
+os_vpad_open(void)
+{
+    return os_vpad_open_slot(0);
+}
+
+bool
+os_vpad_is_open(void)
+{
+    return os_vpad_is_open_slot(0);
+}
+
+void
+os_vpad_close(void)
+{
+    os_vpad_close_slot(0);
+}
+
+int
+os_vpad_send_at(const void *pad_data, uint64_t now)
+{
+    return os_vpad_send_slot_at(0, pad_data, now);
+}
+
+int
+os_vpad_get_rumble(uint8_t *large, uint8_t *small, uint8_t color[3])
+{
+    return os_vpad_get_rumble_slot(0, large, small, color);
 }

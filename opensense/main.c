@@ -1,12 +1,29 @@
 #include "opensense.h"
 #include <orbis/_types/pad.h>
+#include <stdio.h>
 #include <string.h>
+
 #define BT_RETRY_US 5000000ull
-#define BT_GAP_SOFT_US 5000000ull
-#define BT_GAP_HARD_US 20000000ull
+#define BT_GAP_SOFT_US 1500000ull     // 1.5 s quiet -> neutral sticks/buttons, mark away
+#define BT_AWAY_GRACE_US 60000000ull  // 60 s grace -> hold P1..P4 slot across range drop / power cycle
 #define BT_POLL_TIMEOUT_MS 4
-#define RUMBLE_POLL_US 20000ull // 50hz rumble poll
+#define RUMBLE_POLL_US 20000ull       // 50 Hz rumble & lightbar poll
+#define OUTPUT_KEEPALIVE_US 500000ull // 500 ms BT output keep-alive when capacity=78
 #define OUTPUT_REARM_US 500000ull
+#define RUMBLE_STUCK_CUTOFF_US 4000000ull
+#define STATUS_WRITE_INTERVAL_US 30000000ull
+
+#define RUN_DIR_PARENT "/data/GoldHEN"
+#define RUN_DIR "/data/GoldHEN/plugins"
+#define RUN_FILE "/data/GoldHEN/plugins/opensense.run"
+#define CAPSCAN_FILE "/data/GoldHEN/plugins/opensense-capscan.txt"
+#define STATUS_FILE "/data/GoldHEN/plugins/opensense-status.txt"
+#define OS_O_RDONLY 0x0000
+#define OS_O_WRONLY 0x0001
+#define OS_O_CREAT 0x0200
+#define OS_O_TRUNC 0x0400
+#define HANDOFF_CHECK_US 250000ull
+
 #ifdef DEBUG
 bool s_dbg_vpad_add;
 bool s_dbg_insert;
@@ -14,15 +31,18 @@ bool s_dbg_rumble;
 static bool s_dbg_crc;
 static bool s_dbg_get;
 static bool s_dbg_envelope;
+#if !defined(OS_DIAG_NO_OUTPUT) && !defined(OS_CAPSCAN)
 static bool s_dbg_output;
+#endif
+#ifndef OS_HOST_TEST
 static bool s_dbg_retry;
+#endif
 static bool s_dbg_bt_open;
 static bool s_dbg_bt_kqueue;
 static bool s_dbg_bt_kevent;
 static bool s_dbg_bt_mask;
 static bool s_dbg_bt_patch;
 static bool s_dbg_bt_register;
-// diag counters [phase1-diag]
 static int s_diag_read;
 static int s_diag_ev_other;
 static int s_diag_report;
@@ -32,18 +52,24 @@ static int s_diag_first_input;
 static int s_diag_ev_all;
 static int s_diag_ev20;
 static int s_diag_gap;
+#if defined(OS_DIAG_NO_OUTPUT) || defined(OS_CAPSCAN)
 static int s_diag_noout;
+#endif
 static int s_diag_resume;
-// link quality stats, dumped every 5 s [phase1-diag3]
+#ifndef OS_HOST_TEST
 static uint64_t s_st_t0;
+#endif
 static uint64_t s_st_events;
 static uint64_t s_st_reports;
 static uint64_t s_st_maxgap_us;
 static uint32_t s_st_softgaps;
 #endif
-#define BT_IOCTL_REGISTER 0x8004622Bul // 0x2B: Put this on the bluetooth event listener
-#define BT_IOCTL_GET_REPORT 0x80206233ul // 0x33: Fetch input report
-#define BT_IOCTL_SEND_REPORT 0x80206232ul // 0x32: push a report TO the pad [rumble, leds]
+
+#define BT_IOCTL_REGISTER 0x8004622Bul
+#define BT_IOCTL_UNREGISTER 0x8004622Cul
+#define BT_IOCTL_GET_REPORT 0x80206233ul
+#define BT_IOCTL_SEND_REPORT 0x80206232ul
+#define BT_ERR_CAPACITY_REJECTED 0x802F3707u
 #define BT_EVENT_FIRST 0x18
 #define BT_EVENT_LAST 0x20
 
@@ -68,26 +94,393 @@ typedef struct
     uint16_t vendor;
     uint16_t product;
 } OsBtDeviceId;
+
+typedef struct
+{
+    uint64_t address;
+    uint64_t last_input_us;
+    uint64_t away_since_us;
+    uint64_t last_output_us;
+    uint64_t last_rumble_us;
+    uint64_t last_rumble_change_us;
+    uint32_t orig_capacity;
+    uint32_t cap_ctx_off;
+    uint32_t cap_link_off;
+    uint8_t rumble_seq;
+    uint8_t last_large;
+    uint8_t last_small;
+    uint8_t last_raw_large;
+    uint8_t last_raw_small;
+    uint8_t last_color[3];
+    uint8_t stop_retries;
+    uint8_t last_notified_bat_state;
+    bool connected;
+    bool away;
+    bool extended_mode;
+    bool cap_patched;
+    bool cap_attempted;
+    bool output_ready;
+    bool output_force;
+    bool output_disabled;
+    bool notified_ext;
+    bool notified_basic;
+    bool notified_low15;
+    bool notified_low5;
+    OsDsState ds;
+} OsBtPad;
+
+#if !defined(OS_DIAG_NO_OUTPUT) && !defined(OS_CAPSCAN)
+static const uint8_t s_player_leds[OS_MAX_PADS] = {0x04u, 0x0Au, 0x15u, 0x1Bu};
+#endif
+static const uint8_t s_default_colors[OS_MAX_PADS][3] = {
+    {0u, 64u, 255u},   // P1: Blue
+    {255u, 0u, 0u},    // P2: Red
+    {0u, 255u, 0u},    // P3: Green
+    {255u, 0u, 255u}}; // P4: Pink
+
 static int s_bt_fd = -1;
 static int s_bt_kq = -1;
-static bool s_bt_connected;
-static uint64_t s_bt_address;
-static uint64_t s_last_input_us;
-static bool s_gap_neutral;
-static uint8_t s_rumble_seq;
-static bool s_output_ready;
-static bool s_output_force;
+static bool s_bt_registered;
+static OsBtPad s_pads[OS_MAX_PADS];
+static bool s_pads_initialized;
+static uint64_t s_last_status_write_us;
+#ifdef OS_CAPSCAN
+static bool s_capscan_done;
+#endif
 
 static void
-handle_report(const uint8_t *report, size_t length)
+ensure_plugin_dirs(void)
+{
+    os_mkdir(RUN_DIR_PARENT, 0777);
+    os_mkdir(RUN_DIR, 0777);
+}
+
+static void
+pad_reset_entry(OsBtPad *p, int slot)
+{
+    memset(p, 0, sizeof(*p));
+    os_ds_state_init(&p->ds);
+    if (slot >= 0 && slot < OS_MAX_PADS)
+    {
+        p->last_color[0] = s_default_colors[slot][0];
+        p->last_color[1] = s_default_colors[slot][1];
+        p->last_color[2] = s_default_colors[slot][2];
+    }
+    p->last_notified_bat_state = 0xFFu;
+}
+
+static void
+ensure_pads_initialized(void)
+{
+    if (s_pads_initialized)
+        return;
+    for (int i = 0; i < OS_MAX_PADS; i++)
+        pad_reset_entry(&s_pads[i], i);
+    s_pads_initialized = true;
+}
+
+static void
+pad_release_slot(int slot)
+{
+    OsBtPad *p;
+
+    if (slot < 0 || slot >= OS_MAX_PADS)
+        return;
+    p = &s_pads[slot];
+    if (p->cap_patched && p->address && p->orig_capacity)
+        os_cap_restore(p->address, p->orig_capacity);
+    if (os_vpad_is_open_slot(slot))
+        os_vpad_close_slot(slot);
+    pad_reset_entry(p, slot);
+}
+
+static int
+pad_find_slot(uint64_t address)
+{
+    if (!address)
+        return -1;
+    for (int i = 0; i < OS_MAX_PADS; i++)
+    {
+        if (s_pads[i].address == address)
+            return i;
+    }
+    return -1;
+}
+
+static int
+pad_acquire_slot(uint64_t address, uint64_t now)
+{
+    int slot = pad_find_slot(address);
+    int oldest_away = -1;
+
+    if (slot >= 0)
+        return slot;
+    if (!address)
+        return -1;
+
+    for (int i = 0; i < OS_MAX_PADS; i++)
+    {
+        if (s_pads[i].address == 0)
+        {
+            pad_reset_entry(&s_pads[i], i);
+            s_pads[i].address = address;
+            s_pads[i].last_input_us = now;
+            return i;
+        }
+    }
+
+    // all 4 slots occupied: reclaim whichever pad has been away longest
+    for (int i = 0; i < OS_MAX_PADS; i++)
+    {
+        if (s_pads[i].away && s_pads[i].away_since_us != 0)
+        {
+            if (oldest_away < 0 || s_pads[i].away_since_us < s_pads[oldest_away].away_since_us)
+                oldest_away = i;
+        }
+    }
+    if (oldest_away >= 0)
+    {
+        pad_release_slot(oldest_away);
+        s_pads[oldest_away].address = address;
+        s_pads[oldest_away].last_input_us = now;
+        return oldest_away;
+    }
+    return -1;
+}
+
+static const char *
+battery_state_str(uint8_t st)
+{
+    if (st == 1u)
+        return "Charging";
+    if (st == 2u)
+        return "Full";
+    return "Discharging";
+}
+
+static void
+write_status_file(uint64_t now)
+{
+    char buf[768];
+    int n = 0;
+    int active = 0;
+    int fd;
+
+    s_last_status_write_us = now;
+    for (int i = 0; i < OS_MAX_PADS; i++)
+    {
+        if (s_pads[i].connected)
+            active++;
+    }
+
+    n += snprintf(buf + n, sizeof(buf) - (size_t)n,
+        "opensense_active_pads=%d\n", active);
+
+    for (int i = 0; i < OS_MAX_PADS && n < (int)sizeof(buf) - 128; i++)
+    {
+        const OsBtPad *p = &s_pads[i];
+        uint8_t b0, b1, b2;
+
+        if (!p->address)
+            continue;
+        b0 = (uint8_t)(p->address & 0xFFu);
+        b1 = (uint8_t)((p->address >> 8) & 0xFFu);
+        b2 = (uint8_t)((p->address >> 16) & 0xFFu);
+        n += snprintf(buf + n, sizeof(buf) - (size_t)n,
+            "P%d: state=%s mode=%s mac=XX:XX:XX:%02X:%02X:%02X cap_patched=%d battery=%u%% (%s)\n",
+            i + 1,
+            p->connected ? "connected" : (p->away ? "away" : "idle"),
+            p->extended_mode ? "0x31-extended" : "0x01-basic",
+            b2, b1, b0,
+            (int)p->cap_patched,
+            (unsigned)p->ds.battery_pct,
+            p->ds.battery_valid ? battery_state_str(p->ds.battery_state) : "n/a");
+    }
+
+    ensure_plugin_dirs();
+    fd = os_open(STATUS_FILE, OS_O_WRONLY | OS_O_CREAT | OS_O_TRUNC, 0666);
+    if (fd >= 0)
+    {
+        os_write(fd, buf, (size_t)n);
+        os_close(fd);
+    }
+}
+
+#ifdef OS_CAPSCAN
+static void
+run_readonly_capscan(uint64_t bt_address)
+{
+    OsCapScanReport rep;
+    char buf[1536];
+    int n = 0;
+    int fd, rc;
+
+    if (s_capscan_done || !bt_address)
+        return;
+    s_capscan_done = true;
+
+    rc = os_cap_scan(bt_address, &rep);
+    n += snprintf(buf + n, sizeof(buf) - (size_t)n,
+        "opensense FW 14.02 read-only capacity scan\n"
+        "kexec_rc=%d\n"
+        "target_mac_low24=XX:XX:XX:%02X:%02X:%02X\n"
+        "allowlist_vid0=0x%06X\n"
+        "primary_0x2612550_valid=%u\n"
+        "rip_globals_checked=%u\n"
+        "range_0x2610000_0x2614000_checked=%u\n"
+        "hit_count=%u\n",
+        rc,
+        (unsigned)((bt_address >> 16) & 0xFFu),
+        (unsigned)((bt_address >> 8) & 0xFFu),
+        (unsigned)(bt_address & 0xFFu),
+        rep.allowlist_vid0,
+        rep.primary_ctx_valid,
+        rep.rip_globals_checked,
+        rep.range_ptrs_checked,
+        rep.hit_count);
+
+    for (uint32_t i = 0; i < rep.hit_count && i < OS_CAPSCAN_MAX_HITS && n < (int)sizeof(buf) - 128; i++)
+    {
+        const OsCapScanHit *h = &rep.hits[i];
+        n += snprintf(buf + n, sizeof(buf) - (size_t)n,
+            "hit[%u]: src=%u ctx_off=0x%07X link_off=0x%05X addr_match=%u vidpid_match=%u vid=0x%04X pid=0x%04X cap=%u\n",
+            i, (unsigned)h->source, h->ctx_off, h->link_off,
+            (unsigned)h->addr_matched, (unsigned)h->vidpid_matched,
+            (unsigned)h->vid, (unsigned)h->pid, h->capacity);
+    }
+
+    ensure_plugin_dirs();
+    fd = os_open(CAPSCAN_FILE, OS_O_WRONLY | OS_O_CREAT | OS_O_TRUNC, 0666);
+    if (fd >= 0)
+    {
+        os_write(fd, buf, (size_t)n);
+        os_close(fd);
+    }
+
+    if (rc == 0 && rep.hit_count > 0)
+    {
+        const OsCapScanHit *h = &rep.hits[0];
+        os_notify("OpenSense capscan: HIT ctx=+0x%X link=+0x%X %04X:%04X cap=%u",
+            h->ctx_off, h->link_off, (unsigned)h->vid, (unsigned)h->pid, h->capacity);
+    }
+    else
+    {
+        os_notify("OpenSense capscan: rc=%d hits=0 (rip=%u range=%u)",
+            rc, rep.rip_globals_checked, rep.range_ptrs_checked);
+    }
+}
+#endif
+
+static void
+prepare_pad_output_mode(int slot, OsBtPad *p)
+{
+#if defined(OS_DIAG_NO_OUTPUT)
+    (void)slot;
+    p->output_disabled = true;
+    p->cap_attempted = true;
+    DIAG_N(s_diag_noout, 1, "OpenSense diag: output disabled (rumble/led skipped)");
+#elif defined(OS_CAPSCAN)
+    (void)slot;
+    p->output_disabled = true;
+    p->cap_attempted = true;
+    run_readonly_capscan(p->address);
+#else
+    int rc;
+
+    if (p->cap_patched)
+        return;
+    p->cap_attempted = true;
+    rc = os_cap_patch(p->address, &p->orig_capacity, &p->cap_ctx_off, &p->cap_link_off);
+    if (rc == 0)
+    {
+        p->cap_patched = true;
+        p->output_disabled = false;
+        p->output_ready = false;
+        p->output_force = true;
+        dbg("P%d capacity patched->78 (orig=%u ctx=+0x%x link=+0x%x)",
+            slot + 1, p->orig_capacity, p->cap_ctx_off, p->cap_link_off);
+    }
+    else
+    {
+        p->cap_patched = false;
+        p->output_disabled = true;
+        dbg("P%d capacity patch unavailable rc=%d, staying in safe 10B mode", slot + 1, rc);
+        if (!p->notified_basic)
+        {
+            p->notified_basic = true;
+            os_notify("OpenSense: DualSense P%d connected (basic mode, cap rc=%d)",
+                slot + 1, rc);
+        }
+    }
+#endif
+}
+
+static void
+check_battery_notifications(int slot, OsBtPad *p, uint64_t now)
+{
+    if (!p->ds.battery_valid)
+        return;
+
+    if (!p->notified_ext)
+    {
+        p->notified_ext = true;
+        p->last_notified_bat_state = p->ds.battery_state;
+        os_notify("OpenSense: DualSense P%d ready (Battery %u%%, %s)",
+            slot + 1, (unsigned)p->ds.battery_pct, battery_state_str(p->ds.battery_state));
+        write_status_file(now);
+        return;
+    }
+
+    if (p->ds.battery_state != p->last_notified_bat_state)
+    {
+        p->last_notified_bat_state = p->ds.battery_state;
+        if (p->ds.battery_state == 1u)
+            os_notify("OpenSense: DualSense P%d charging (%u%%)",
+                slot + 1, (unsigned)p->ds.battery_pct);
+        else if (p->ds.battery_state == 2u)
+            os_notify("OpenSense: DualSense P%d battery full (100%%)", slot + 1);
+        write_status_file(now);
+    }
+
+    if (p->ds.battery_state == 0u)
+    {
+        if (p->ds.battery_pct <= 5u && !p->notified_low5)
+        {
+            p->notified_low5 = true;
+            p->notified_low15 = true;
+            os_notify("OpenSense: DualSense P%d battery critical (%u%%)",
+                slot + 1, (unsigned)p->ds.battery_pct);
+        }
+        else if (p->ds.battery_pct <= 15u && !p->notified_low15)
+        {
+            p->notified_low15 = true;
+            os_notify("OpenSense: DualSense P%d low battery (%u%%)",
+                slot + 1, (unsigned)p->ds.battery_pct);
+        }
+    }
+    else
+    {
+        if (p->ds.battery_pct > 20u)
+        {
+            p->notified_low15 = false;
+            p->notified_low5 = false;
+        }
+    }
+}
+
+static void
+handle_report_for_address(uint64_t address, const uint8_t *report, size_t length)
 {
     uint8_t simple[10];
     const uint8_t *data;
     OrbisPadData pad;
+    OsBtPad *p;
     size_t data_len;
+    uint64_t now;
+    int slot;
+
     if (length == 78 && report[0] == 0x31)
     {
-        // The crc travels little endian in the last four bytes
         uint32_t expected = (uint32_t)report[74] |
             ((uint32_t)report[75] << 8) |
             ((uint32_t)report[76] << 16) |
@@ -104,14 +497,21 @@ handle_report(const uint8_t *report, size_t length)
         data = report + 2;
         data_len = 76;
     }
-
-    else if (length == 10 && report[0] == 0x01)
+    else if ((length == 10 || length == 9) && report[0] == 0x01)
     {
         memset(simple, 0, sizeof(simple));
         for (unsigned i = 0; i < 4; i++)
             simple[i] = report[i + 1];
-        simple[4] = report[8];
-        simple[5] = report[9];
+        if (length == 10)
+        {
+            simple[4] = report[8];
+            simple[5] = report[9];
+        }
+        else
+        {
+            simple[4] = (report[6] & 0x04) ? 255 : 0;
+            simple[5] = (report[6] & 0x08) ? 255 : 0;
+        }
         simple[7] = report[5];
         simple[8] = report[6];
         simple[9] = report[7] & 3;
@@ -124,50 +524,83 @@ handle_report(const uint8_t *report, size_t length)
             (unsigned)length, length ? report[0] : 0);
         return;
     }
+
     if ((data[7] & 0x0F) > 8)
         return;
-    DIAG_N(s_diag_first_input, 1, "OpenSense diag: first DualSense input (len=%u)",
-        (unsigned)length);
 
-    uint64_t now = os_time_us();
+    now = os_time_us();
+    slot = pad_acquire_slot(address, now);
+    if (slot < 0)
+        return;
+    p = &s_pads[slot];
+
+    DIAG_N(s_diag_first_input, 4, "OpenSense diag: P%d first DualSense input (len=%u)",
+        slot + 1, (unsigned)length);
 
 #ifdef DEBUG
-    if (s_bt_connected && s_last_input_us)
+    if (p->connected && p->last_input_us)
     {
-        uint64_t g = now - s_last_input_us;
+        uint64_t g = now - p->last_input_us;
 
         if (g > s_st_maxgap_us)
             s_st_maxgap_us = g;
         if (g > 300000ull)
-            DIAG_N(s_diag_resume, 10, "OpenSense diag: input resumed after %llu ms gap",
-                (unsigned long long)(g / 1000));
+            DIAG_N(s_diag_resume, 10, "OpenSense diag: P%d input resumed after %llu ms gap",
+                slot + 1, (unsigned long long)(g / 1000));
     }
     s_st_reports++;
 #endif
 
-    if (!s_bt_connected || now - s_last_input_us > OUTPUT_REARM_US)
+    if (!p->connected || p->away || (p->last_input_us && now - p->last_input_us > OUTPUT_REARM_US))
     {
-        s_output_ready = false;
-        s_output_force = true;
+        bool was_away = p->away;
+
+        p->connected = true;
+        p->away = false;
+        p->away_since_us = 0;
+        p->output_ready = false;
+        p->output_force = true;
+        if (was_away)
+            p->cap_patched = false; // re-verify link capacity after wireless reconnect
+        prepare_pad_output_mode(slot, p);
+        write_status_file(now);
     }
-    s_bt_connected = true;
-    s_last_input_us = now;
-    s_gap_neutral = false;
 
-    os_ds_decode(data, data_len, &pad);
-    if (!os_vpad_is_open())
+    p->last_input_us = now;
+    if (data_len == 76)
+        p->extended_mode = true;
+
+    os_ds_decode_ex(&p->ds, data, data_len, now, &pad);
+    if (!os_vpad_is_open_slot(slot))
     {
-        int vrc = os_vpad_open();
+        int vrc = os_vpad_open_slot(slot);
 
-        DIAG_N(s_diag_vpad, 3, "OpenSense diag: vpad open rc=%d", vrc);
+        DIAG_N(s_diag_vpad, 4, "OpenSense diag: P%d vpad open rc=%d", slot + 1, vrc);
         (void)vrc;
+        // send immediate handshake if capacity was patched to 78
+        if (p->cap_patched && !p->output_disabled)
+            os_bt_send_rumble_slot(slot, 0, 0, p->last_color);
     }
-    os_vpad_send_at(&pad, now);
+    os_vpad_send_slot_at(slot, &pad, now);
+
+    if (data_len == 76)
+        check_battery_notifications(slot, p, now);
+    if (now - s_last_status_write_us >= STATUS_WRITE_INTERVAL_US)
+        write_status_file(now);
 }
 
 static void
 close_transport(void)
 {
+    if (s_bt_registered && s_bt_fd >= 0)
+    {
+        OsBtDeviceId device;
+
+        device.vendor = SONY_VID;
+        device.product = DUALSENSE_PID;
+        os_ioctl(s_bt_fd, BT_IOCTL_UNREGISTER, &device);
+    }
+    s_bt_registered = false;
     if (s_bt_kq >= 0)
     {
         os_close(s_bt_kq);
@@ -185,29 +618,28 @@ os_bt_init(void)
 {
     OsKevent change;
     OsBtDeviceId device;
-    // report types 0x18 thru 0x20... 9 bits needs a 8 byte write
     uint64_t mask = 0x1FF000000ull;
     long rc;
 
-    // Opens the bluetooth driver
-    // Also 2 means O_RDWR
+    ensure_pads_initialized();
+
     s_bt_fd = os_open("/dev/bt", 2, 0);
     if (s_bt_fd < 0)
     {
         DBG_ONCE(s_dbg_bt_open, "bt open rc=%d", s_bt_fd);
-        return -1; // no file means no pad [give up for now.....]
+        return -1;
     }
     s_bt_kq = os_kqueue();
     if (s_bt_kq < 0)
     {
         DBG_ONCE(s_dbg_bt_kqueue, "bt kqueue rc=%d", s_bt_kq);
-        close_transport(); // fd already opened so put it down
+        close_transport();
         return -1;
     }
     memset(&change, 0, sizeof(change));
     change.ident = (uint64_t)s_bt_fd;
     change.filter = -1; // EVFILT_READ
-    change.flags = 1; // EV_ADD
+    change.flags = 1;   // EV_ADD
     rc = os_kevent(s_bt_kq, &change, 1, NULL, 0, NULL);
     if (rc != 0)
     {
@@ -224,7 +656,6 @@ os_bt_init(void)
         return -1;
     }
 
-    // let the DualSense vid/pid through the kernel bthid allowlist
     rc = os_patch_apply();
     if (rc != 0)
     {
@@ -242,8 +673,63 @@ os_bt_init(void)
         close_transport();
         return -1;
     }
-
+    s_bt_registered = true;
     return 0;
+}
+
+static void
+check_pad_timeouts(uint64_t now)
+{
+    OrbisPadData blank;
+
+    memset(&blank, 0, sizeof(blank));
+    blank.leftStick.x = 128;
+    blank.leftStick.y = 128;
+    blank.rightStick.x = 128;
+    blank.rightStick.y = 128;
+    blank.quat.w = 1.0f;
+    blank.vel.y = 1.0f;
+
+    for (int i = 0; i < OS_MAX_PADS; i++)
+    {
+        OsBtPad *p = &s_pads[i];
+        uint64_t gap;
+
+        if (!p->address)
+            continue;
+
+        if (p->away)
+        {
+            if (now - p->away_since_us > BT_AWAY_GRACE_US)
+            {
+                DIAG_N(s_diag_gap, 4,
+                    "OpenSense diag: P%d away grace expired, closing vpad", i + 1);
+                pad_release_slot(i);
+                write_status_file(now);
+                continue;
+            }
+            if (os_vpad_is_open_slot(i))
+                os_vpad_send_slot_at(i, &blank, now);
+            continue;
+        }
+
+        if (!p->connected || !p->last_input_us)
+            continue;
+
+        gap = now - p->last_input_us;
+        if (gap > BT_GAP_SOFT_US)
+        {
+            p->connected = false;
+            p->away = true;
+            p->away_since_us = now;
+#ifdef DEBUG
+            s_st_softgaps++;
+#endif
+            if (os_vpad_is_open_slot(i))
+                os_vpad_send_slot_at(i, &blank, now);
+            write_status_file(now);
+        }
+    }
 }
 
 int
@@ -253,45 +739,18 @@ os_bt_poll(void)
     OsKeventTimeout timeout;
     uint8_t buffer[256];
     int processed = 0;
+
+    ensure_pads_initialized();
     while (s_bt_fd >= 0 && s_bt_kq >= 0 && processed < 32)
     {
         timeout.sec = 0;
-        timeout.nsec = BT_POLL_TIMEOUT_MS * 1000000L; // the 4 ms wait itself
+        timeout.nsec = BT_POLL_TIMEOUT_MS * 1000000L;
 
         long ready = os_kevent(s_bt_kq, NULL, 0, &event, 1, &timeout);
         if (ready <= 0)
         {
-            if (processed == 0 && s_bt_connected)
-            {
-                uint64_t now = os_time_us();
-                uint64_t gap = now - s_last_input_us;
-
-                if (gap > BT_GAP_SOFT_US && !s_gap_neutral)
-                {
-                    OrbisPadData blank;
-
-                    memset(&blank, 0, sizeof(blank));
-                    blank.leftStick.x = 128;
-                    blank.leftStick.y = 128;
-                    blank.rightStick.x = 128;
-                    blank.rightStick.y = 128;
-
-                    s_gap_neutral = true;
-#ifdef DEBUG
-                    s_st_softgaps++;
-#endif
-                    os_vpad_send_at(&blank, now);
-                }
-                if (gap > BT_GAP_HARD_US)
-                {
-                    DIAG_N(s_diag_gap, 3,
-                        "OpenSense diag: no input for %llu ms, closing vpad",
-                        (unsigned long long)(gap / 1000));
-                    s_bt_connected = false;
-                    s_bt_address = 0;
-                    os_vpad_close();
-                }
-            }
+            if (processed == 0)
+                check_pad_timeouts(os_time_us());
             break;
         }
 
@@ -300,8 +759,7 @@ os_bt_poll(void)
             count > 0 ? buffer[0] : 0);
         if (count <= 0)
             break;
-        // 16 bytes each record... first byte is the event type
-        // next 7 are padding... the address sits at offset 8
+
         for (long pos = 0; pos + 16 <= count; pos += 16)
         {
             uint8_t ev_type = buffer[pos];
@@ -322,7 +780,22 @@ os_bt_poll(void)
             for (unsigned i = 0; i < 8; i++)
                 address |= ((uint64_t)buffer[pos + 8 + i]) << (8 * i);
 
+            // fresh link establishment resets kernel link capacity back to 22
+            if (ev_type == 0x18 || ev_type == 0x19)
+            {
+                int existing = pad_find_slot(address);
+                if (existing >= 0)
+                {
+                    s_pads[existing].cap_patched = false;
+                    s_pads[existing].cap_attempted = false;
+                    s_pads[existing].output_ready = false;
+                    s_pads[existing].output_force = true;
+                    s_pads[existing].extended_mode = false;
+                }
+            }
+
             memset(&req, 0, sizeof(req));
+            memset(report, 0, sizeof(report));
             req.address = address;
             req.buffer = report;
             req.capacity = sizeof(report);
@@ -342,13 +815,10 @@ os_bt_poll(void)
                     "bt get rc=%ld ev=0x%02x addr=0x%llx", result, ev_type,
                     (unsigned long long)address);
 
-            // The kernel returns [len][0x1f] followed by the report body
-            // Since len include these 2 bytes... must equal to body length + 2
             if (result >= 2 && result <= (long)sizeof(report) &&
                 (long)report[0] + 2 == result && report[1] == 0x1F)
             {
-                s_bt_address = address;
-                handle_report(report + 2, (size_t)(result - 2));
+                handle_report_for_address(address, report + 2, (size_t)(result - 2));
             }
             else if (result >= 1)
                 DBG_ONCE(s_dbg_envelope,
@@ -359,98 +829,235 @@ os_bt_poll(void)
         processed++;
     }
 
+    check_pad_timeouts(os_time_us());
     return processed != 0;
 }
 
-static void
-bt_send_output(uint8_t *out)
+#if !defined(OS_DIAG_NO_OUTPUT) && !defined(OS_CAPSCAN)
+static int
+bt_send_output_addr(uint64_t address, uint8_t *out, long *out_raw_rc)
 {
     OsBtSendReq req;
     uint32_t crc;
+    long out_rc;
 
     crc = os_ds_crc32(0xA2, out, 74);
     for (unsigned i = 0; i < 4; i++)
-        out[74 + i] = crc >> (8 * i);
+        out[74 + i] = (uint8_t)(crc >> (8 * i));
 
     memset(&req, 0, sizeof(req));
-    req.address = s_bt_address;
+    req.address = address;
     req.buffer = out;
     req.size = 78;
     req.report_id = 0x31;
+    out_rc = os_ioctl(s_bt_fd, BT_IOCTL_SEND_REPORT, &req);
+    if (out_raw_rc)
+        *out_raw_rc = out_rc;
+    if (out_rc < 0)
     {
-        long out_rc = os_ioctl(s_bt_fd, BT_IOCTL_SEND_REPORT, &req);
+        DBG_ONCE(s_dbg_output, "bt output rc=%ld (0x%lx)", out_rc, (unsigned long)out_rc);
+        return -1;
+    }
+    return 0;
+}
+#endif
 
-        if (out_rc < 0)
+void
+os_bt_send_rumble_slot(int slot, uint8_t large, uint8_t small, const uint8_t color[3])
+{
+    OsBtPad *p;
+
+    ensure_pads_initialized();
+    if (s_bt_fd < 0 || slot < 0 || slot >= OS_MAX_PADS)
+        return;
+    p = &s_pads[slot];
+    if (!p->connected || !p->address)
+        return;
+
+#if defined(OS_DIAG_NO_OUTPUT) || defined(OS_CAPSCAN)
+    DIAG_N(s_diag_noout, 1, "OpenSense diag: output disabled (rumble/led skipped)");
+    p->output_force = false;
+    (void)large;
+    (void)small;
+    (void)color;
+    return;
+#else
+    {
+        uint8_t out[78];
+        long raw_rc = 0;
+        uint8_t r, g, b;
+
+        if (p->output_disabled || !p->cap_patched)
         {
-            // unknown? 0x802f3707 exact name is unknown
-            DBG_ONCE(s_dbg_output, "bt output rc=%ld", out_rc);
+            p->output_force = false;
+            return;
+        }
+
+        p->last_output_us = os_time_us();
+        if (!p->output_ready)
+        {
+            memset(out, 0, sizeof(out));
+            out[0] = 0x31;
+            out[1] = (uint8_t)((p->rumble_seq++ & 0x0Fu) << 4);
+            out[2] = 0x10;
+            out[41] = 0x02;
+            out[44] = 0x02;
+            if (bt_send_output_addr(p->address, out, &raw_rc) == 0)
+            {
+                p->output_ready = true;
+            }
+            else if ((uint32_t)raw_rc == BT_ERR_CAPACITY_REJECTED)
+            {
+                p->cap_patched = false;
+                p->output_disabled = true;
+                p->output_force = false;
+            }
+            return;
+        }
+
+        if (color && (color[0] || color[1] || color[2]))
+        {
+            r = color[0] > 63 ? 255 : (uint8_t)(color[0] * 4);
+            g = color[1] > 63 ? 255 : (uint8_t)(color[1] * 4);
+            b = color[2] > 63 ? 255 : (uint8_t)(color[2] * 4);
+            p->last_color[0] = r;
+            p->last_color[1] = g;
+            p->last_color[2] = b;
+        }
+        else
+        {
+            r = p->last_color[0];
+            g = p->last_color[1];
+            b = p->last_color[2];
+        }
+
+        memset(out, 0, sizeof(out));
+        out[0] = 0x31;
+        out[1] = (uint8_t)((p->rumble_seq++ & 0x0Fu) << 4);
+        out[2] = 0x10;
+        out[3] = 0x03;
+        out[4] = 0x14;
+        out[5] = small;
+        out[6] = large;
+        out[46] = s_player_leds[slot];
+        out[47] = r;
+        out[48] = g;
+        out[49] = b;
+
+        if (bt_send_output_addr(p->address, out, &raw_rc) == 0)
+        {
+            p->output_force = false;
+        }
+        else if ((uint32_t)raw_rc == BT_ERR_CAPACITY_REJECTED)
+        {
+            p->cap_patched = false;
+            p->output_disabled = true;
+            p->output_force = false;
         }
     }
+#endif
 }
 
 void
 os_bt_send_rumble(uint8_t large, uint8_t small, const uint8_t color[3])
 {
-    uint8_t out[78];
-
-    if (s_bt_fd < 0 || !s_bt_connected || !s_bt_address)
-    {
-        return;
-    }
-#ifdef OS_DIAG_NO_OUTPUT
-    // diag build: never send output reports, to test whether they drop the link
-    DIAG_N(s_diag_noout, 1, "OpenSense diag: output disabled (rumble/led skipped)");
-    (void)large;
-    (void)small;
-    (void)color;
-    return;
-#endif
-    if (!s_output_ready)
-    {
-        memset(out, 0, sizeof(out));
-        out[0] = 0x31;
-        out[1] = (s_rumble_seq++ & 0x0F) << 4;
-        out[2] = 0x10;
-        out[41] = 0x02;
-        out[44] = 0x02;
-        bt_send_output(out);
-        s_output_ready = true;
-    }
-    memset(out, 0, sizeof(out));
-    out[0] = 0x31;
-    // count goes up each send so repeat frames don't read as copies
-    out[1] = (s_rumble_seq++ & 0x0F) << 4;
-    out[2] = 0x10; // dualshock output tag
-    out[3] = 0x03; // rumble and compatible vibration flags
-    out[4] = 0x14; // lightbar and player indicator
-    out[5] = small; // right motor
-    out[6] = large; // left motor
-    out[46] = 0x04; // player leds
-    out[47] = color[0] > 63 ? 255 : (uint8_t)(color[0] * 4);
-    out[48] = color[1] > 63 ? 255 : (uint8_t)(color[1] * 4);
-    out[49] = color[2] > 63 ? 255 : (uint8_t)(color[2] * 4);
-    bt_send_output(out);
+    os_bt_send_rumble_slot(0, large, small, color);
 }
 
 bool
 os_bt_connected(void)
 {
-    return s_bt_connected;
+    ensure_pads_initialized();
+    for (int i = 0; i < OS_MAX_PADS; i++)
+    {
+        if (s_pads[i].connected)
+            return true;
+    }
+    return false;
 }
 
-/*
- * single instance handoff: each instance writes its own id into RUN_FILE at start.
- * every second an instance re-reads it; if another (newer) instance wrote a
- * different id, this one releases the vpad and /dev/bt and goes idle,
- * so a new build can be sent over 9090 without rebooting.
- * only file touched: /data/GoldHEN/plugins/opensense.run
- */
-#define RUN_FILE "/data/GoldHEN/plugins/opensense.run"
-#define OS_O_RDONLY 0x0000
-#define OS_O_WRONLY 0x0001
-#define OS_O_CREAT 0x0200
-#define OS_O_TRUNC 0x0400
-#define HANDOFF_CHECK_US 1000000ull
+static void
+poll_rumble_and_keepalive_all(uint64_t now)
+{
+    for (int i = 0; i < OS_MAX_PADS; i++)
+    {
+        OsBtPad *p = &s_pads[i];
+        uint8_t large = 0, small = 0;
+        uint8_t color[3] = {0, 0, 0};
+        bool rumble_changed, color_changed, should_send = false;
+
+        if (!p->connected || !p->address)
+            continue;
+
+        if (os_vpad_get_rumble_slot(i, &large, &small, color) == 0)
+        {
+            if (large != p->last_raw_large || small != p->last_raw_small)
+            {
+                p->last_raw_large = large;
+                p->last_raw_small = small;
+                p->last_rumble_change_us = now;
+            }
+            if ((large || small) && p->last_rumble_change_us != 0 &&
+                now - p->last_rumble_change_us >= RUMBLE_STUCK_CUTOFF_US)
+            {
+                large = 0;
+                small = 0;
+            }
+
+            rumble_changed = (large != p->last_large) || (small != p->last_small);
+            color_changed = (color[0] || color[1] || color[2]) &&
+                ((color[0] > 63 ? 255 : (uint8_t)(color[0] * 4)) != p->last_color[0] ||
+                 (color[1] > 63 ? 255 : (uint8_t)(color[1] * 4)) != p->last_color[1] ||
+                 (color[2] > 63 ? 255 : (uint8_t)(color[2] * 4)) != p->last_color[2]);
+
+            if (large || small)
+                p->stop_retries = 0;
+
+            if (p->output_force)
+            {
+                should_send = true;
+            }
+            else if (rumble_changed)
+            {
+                should_send = true;
+                if (large == 0 && small == 0)
+                    p->stop_retries = 2;
+            }
+            else if (large == 0 && small == 0 && p->stop_retries > 0 &&
+                now - p->last_rumble_us >= 50000ull)
+            {
+                should_send = true;
+                p->stop_retries--;
+            }
+            else if (color_changed)
+            {
+                should_send = true;
+            }
+            else if ((large || small) && now - p->last_rumble_us >= 100000ull)
+            {
+                should_send = true;
+            }
+            else if (p->cap_patched && !p->output_disabled &&
+                now - p->last_output_us >= OUTPUT_KEEPALIVE_US)
+            {
+                should_send = true;
+            }
+
+            if (should_send)
+            {
+                p->last_large = large;
+                p->last_small = small;
+                p->last_rumble_us = now;
+                os_bt_send_rumble_slot(i, large, small, color);
+            }
+        }
+        else if (p->cap_patched && !p->output_disabled &&
+            (p->output_force || now - p->last_output_us >= OUTPUT_KEEPALIVE_US))
+        {
+            os_bt_send_rumble_slot(i, 0, 0, NULL);
+        }
+    }
+}
 
 static uint64_t s_instance_id;
 
@@ -459,7 +1066,8 @@ handoff_claim(void)
 {
     int fd;
 
-    s_instance_id = os_time_us() | 1; // never 0
+    s_instance_id = os_time_us() | 1;
+    ensure_plugin_dirs();
     fd = os_open(RUN_FILE, OS_O_WRONLY | OS_O_CREAT | OS_O_TRUNC, 0666);
     if (fd < 0)
     {
@@ -470,7 +1078,6 @@ handoff_claim(void)
     os_close(fd);
 }
 
-// true when a newer instance has taken over
 static bool
 handoff_superseded(void)
 {
@@ -485,15 +1092,84 @@ handoff_superseded(void)
     return id != 0 && id != s_instance_id;
 }
 
+#ifdef OS_HOST_TEST
+void
+os_test_handoff_claim(void)
+{
+    handoff_claim();
+}
+
+bool
+os_test_handoff_superseded(void)
+{
+    return handoff_superseded();
+}
+
+void
+os_test_bt_tick_rumble(uint64_t now)
+{
+    poll_rumble_and_keepalive_all(now);
+}
+
+void
+os_test_bt_shutdown(void)
+{
+    for (int i = 0; i < OS_MAX_PADS; i++)
+        pad_release_slot(i);
+    close_transport();
+    s_pads_initialized = false;
+#ifdef OS_CAPSCAN
+    s_capscan_done = false;
+#endif
+}
+
+int
+os_test_bt_active_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < OS_MAX_PADS; i++)
+    {
+        if (s_pads[i].connected)
+            n++;
+    }
+    return n;
+}
+
+bool
+os_test_bt_slot_state(int slot, bool *connected, bool *away, bool *cap_patched,
+    uint8_t *bat_pct, uint8_t *bat_state)
+{
+    if (slot < 0 || slot >= OS_MAX_PADS || !s_pads[slot].address)
+        return false;
+    if (connected)
+        *connected = s_pads[slot].connected;
+    if (away)
+        *away = s_pads[slot].away;
+    if (cap_patched)
+        *cap_patched = s_pads[slot].cap_patched;
+    if (bat_pct)
+        *bat_pct = s_pads[slot].ds.battery_pct;
+    if (bat_state)
+        *bat_state = s_pads[slot].ds.battery_state;
+    return true;
+}
+#else
 static void
 handoff_release_and_idle(void)
 {
-    os_notify("OpenSense: newer instance started, this one is stopping");
-    os_vpad_close();
+    for (int i = 0; i < OS_MAX_PADS; i++)
+    {
+        if (s_pads[i].cap_patched && s_pads[i].address && s_pads[i].orig_capacity)
+        {
+            os_cap_restore(s_pads[i].address, s_pads[i].orig_capacity);
+            s_pads[i].cap_patched = false;
+        }
+    }
     close_transport();
-    s_bt_connected = false;
-    s_bt_address = 0;
-    // park forever instead of exiting, so the host process is left alone
+    os_vpad_close_all();
+    for (int i = 0; i < OS_MAX_PADS; i++)
+        pad_reset_entry(&s_pads[i], i);
+    os_notify("OpenSense: newer instance started, this one is stopping");
     for (;;)
         os_usleep(3600u * 1000000u);
 }
@@ -501,18 +1177,14 @@ handoff_release_and_idle(void)
 int
 main(void)
 {
-    static uint8_t last_large;
-    static uint8_t last_small;
-    static uint8_t last_color[3];
-    static uint64_t last_rumble_us;
     static uint64_t last_rumble_check_us;
     uint64_t last_bt_attempt;
     bool bt_ok;
 
     os_kernel_init();
+    ensure_pads_initialized();
     dbg("opensense DEBUG start");
 
-    // take over from any older instance, give it time to let go of /dev/bt
     handoff_claim();
     os_usleep(1500000u);
     uint64_t last_handoff_check_us = os_time_us();
@@ -534,9 +1206,19 @@ main(void)
         bt_ok = bt_rc == 0;
     }
     if (bt_ok)
-        os_notify("OpenSense daemon is ready, connect your Dualsense Controller.");
+    {
+#ifdef OS_CAPSCAN
+        os_notify("OpenSense [CAPSCAN read-only] ready, connect DualSense.");
+#elif defined(OS_DIAG_NO_OUTPUT)
+        os_notify("OpenSense [basic 10B] ready, connect up to 4 DualSense.");
+#else
+        os_notify("OpenSense daemon is ready, connect up to 4 DualSense.");
+#endif
+    }
     else
+    {
         os_notify("OpenSense daemon is not on? please turn on bluetooth");
+    }
     last_bt_attempt = os_time_us();
 
     for (;;)
@@ -554,10 +1236,18 @@ main(void)
             s_st_t0 = now;
         if (now - s_st_t0 >= 5000000ull)
         {
-            dbg("stats 5s: events=%llu reports=%llu maxgap=%llums softgaps=%u connected=%d vpad=%d",
+            int active_pads = 0, open_vpads = 0;
+            for (int i = 0; i < OS_MAX_PADS; i++)
+            {
+                if (s_pads[i].connected)
+                    active_pads++;
+                if (os_vpad_is_open_slot(i))
+                    open_vpads++;
+            }
+            dbg("stats 5s: events=%llu reports=%llu maxgap=%llums softgaps=%u pads=%d vpads=%d",
                 (unsigned long long)s_st_events, (unsigned long long)s_st_reports,
                 (unsigned long long)(s_st_maxgap_us / 1000), s_st_softgaps,
-                (int)s_bt_connected, (int)os_vpad_is_open());
+                active_pads, open_vpads);
             s_st_t0 = now;
             s_st_events = 0;
             s_st_reports = 0;
@@ -581,7 +1271,7 @@ main(void)
                     bt_ok = bt_rc == 0;
                 }
                 if (bt_ok)
-                    os_notify("OpenSense daemon is ready, connect your Dualsense Controller.");
+                    os_notify("OpenSense daemon is ready, connect up to 4 DualSense.");
             }
             os_usleep(BT_POLL_TIMEOUT_MS * 1000u);
         }
@@ -590,37 +1280,9 @@ main(void)
 
         if (now - last_rumble_check_us >= RUMBLE_POLL_US)
         {
-            uint8_t large = 0;
-            uint8_t small = 0;
-            uint8_t color[3] = {0, 0, 0};
-
             last_rumble_check_us = now;
-
-            if (os_vpad_get_rumble(&large, &small, color) == 0)
-            {
-                bool changed = s_output_force ||
-                    (large != last_large) ||
-                    (small != last_small) ||
-                    (color[0] != last_color[0]) ||
-                    (color[1] != last_color[1]) ||
-                    (color[2] != last_color[2]);
-
-                if (changed || ((large || small) && now - last_rumble_us >= 100000ull))
-                {
-                    last_large = large;
-                    last_small = small;
-                    last_color[0] = color[0];
-                    last_color[1] = color[1];
-                    last_color[2] = color[2];
-                    last_rumble_us = now;
-
-                    if (os_bt_connected())
-                    {
-                        os_bt_send_rumble(large, small, color);
-                        s_output_force = false;
-                    }
-                }
-            }
+            poll_rumble_and_keepalive_all(now);
         }
     }
 }
+#endif

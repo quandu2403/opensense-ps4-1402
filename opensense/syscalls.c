@@ -8,6 +8,7 @@
 #define SYS_CLOSE 6
 #define SYS_KEXEC 11
 #define SYS_IOCTL 54
+#define SYS_MKDIR 136
 #define SYS_CLOCKGETTIME 232
 #define SYS_NANOSLEEP 240
 #define SYS_DLSYM 591
@@ -32,6 +33,7 @@ __error(void)
 void *
 __tls_get_addr(void *m)
 {
+    (void)m;
     return NULL;
 }
 
@@ -43,6 +45,13 @@ os_open(const char *path, int flags, int mode)
 
     rc = (int)os_syscall(SYS_OPEN, (long)path, flags, mode, 0, 0, 0);
     return rc;
+}
+
+// mkdir(2) returns 0 on success, negative errno (e.g. -17 EEXIST) on failure
+int
+os_mkdir(const char *path, int mode)
+{
+    return (int)os_syscall(SYS_MKDIR, (long)path, mode, 0, 0, 0, 0);
 }
 // read(2) returns bytes read, 0 at eof, negative on failure
 int

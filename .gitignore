@@ -1,4 +1,10 @@
 build/
 logs/
+test/
+dumps/
 *.o
 *.elf
+*.log
+*.bak
+*capscan*
+klog*

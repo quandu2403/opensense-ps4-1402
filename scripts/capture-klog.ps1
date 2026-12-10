@@ -10,14 +10,19 @@ param(
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $f = Join-Path $OutDir "klog-$(Get-Date -Format yyyyMMdd-HHmmss).txt"
 $c = New-Object System.Net.Sockets.TcpClient
-$c.Connect($Ip, 3232)
-$s = $c.GetStream(); $s.ReadTimeout = 1000
-$buf = New-Object byte[] 65536
-$fs = [IO.File]::Open($f, 'Create', 'Write', 'Read')
-$end = (Get-Date).AddSeconds($Seconds)
-while ((Get-Date) -lt $end) {
-    try { $n = $s.Read($buf, 0, $buf.Length); if ($n -le 0) { break }; $fs.Write($buf, 0, $n); $fs.Flush() } catch { }
+$fs = $null
+try {
+    $c.Connect($Ip, 3232)
+    $s = $c.GetStream(); $s.ReadTimeout = 1000
+    $buf = New-Object byte[] 65536
+    $fs = [IO.File]::Open($f, 'Create', 'Write', 'Read')
+    $end = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $end) {
+        try { $n = $s.Read($buf, 0, $buf.Length); if ($n -le 0) { break }; $fs.Write($buf, 0, $n); $fs.Flush() } catch { }
+    }
+} finally {
+    if ($fs) { $fs.Close() }
+    $c.Close()
 }
-$fs.Close(); $c.Close()
 "saved $f"
 Select-String -Path $f -Pattern '(?i)opensense|stats 5s|bt |vpad' | ForEach-Object { $_.Line.Trim() } | Select-Object -Last 60
