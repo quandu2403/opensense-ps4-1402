@@ -1,0 +1,131 @@
+= opensense
+
+DualSense (PlayStation 5) controller support on jailbroken PlayStation 4s
+
+[quote]
+____
+[.lead]
+*I wanna note here that, I have only tested opensense on firmwares, 13.04, 13.50, 13.52, 14.00 and 14.02. I do not have any older firmware Playstation 4's, If you got a older firmware Playstation 4 that is jailbroken, Please contribute if you want to!!* +
+*Also i am gonna assume that all 13.xx firmwares will work fine, same for 12.xx firmwares*
+____
+
+== The method
+
+The PlayStation 4 Bluetooth allowlist does not include the DualSense VID and PID pair, which is `0x054C:0x0CE6`. opensense runs in userspace and calls syscall 11, which is kexec, to run a Ring 0 callback. The callback resolves the kernel base from LSTAR, scans the kernel text for `CMP` immediates holding the Thrustmaster values `0x044F` and `0x1000`, then rewrites the matching allowlist entries to Sony VID `0x054C` and DualSense PID `0x0CE6`. This lets `/dev/bt` register the DualSense. The payload then decodes DualSense HID reports and inserts decoded state into a Type 1 virtual DualShock 4 pad.
+
+== How do i get this payload to work?
+
+Now, the first thing I will knock out here is this: you need a jailbroken PlayStation 4 and a computer with the OpenOrbis Toolchain installed.
+
+I am using FreeBSD, so I set `TOOLCHAIN` in the Makefile to `/usr/local/OpenOrbis-PS4-Toolchain`. If your OpenOrbis Toolchain is installed at that exact path, skip this step. Otherwise, change `TOOLCHAIN` in the POSIX `Makefile` to your own path. Also make sure `clang` and `ld.lld` are in your `PATH`.
+
+To check your environment variable:
+
+[source,shell]
+----
+echo $OO_PS4_TOOLCHAIN
+----
+
+[quote]
+____
+Just a heads up, the POSIX `Makefile` doesn't look at `$OO_PS4_TOOLCHAIN`. It uses the hardcoded `TOOLCHAIN` at the top of the file, so check that line.
+____
+
+[quote]
+____
+Another heads up, change the IP.
+____
+
+Build with `make`, and `opensense.elf` will appear. Save it for later.
+
+There are 2 ways to run this.
+
+=== The automatic way, plugins.ini
+
+GoldHEN loads everything listed in `/data/GoldHEN/plugins.ini` every time GoldHEN boots.
+
+. put `opensense.elf` to `/data/GoldHEN/plugins/` on the console (GoldHEN runs an FTP server on port 2121, so point your client at 192.xxx.x.xx:2121. using any ftp client you have, like for example filezilla)
+. now add this path under `[default]` in `/data/GoldHEN/plugins.ini`
++
+[source,ini]
+----
+[default]
+/data/GoldHEN/plugins/opensense.elf
+----
++
+. reboot the console. bam!
+
+=== The manual way [wouldn't do unless you're developing]
+
+Needs https://www.dest-unreach.org/socat/[socat] on your computer, and GoldHEN's payload loader listening on the console.
+
+[source,shell]
+----
+# Note you may need to change the IP
+make send
+----
+
+[source,shell]
+----
+# Or you can do this:
+make send PS4_HOST=192.xxx.x.xx
+----
+
+== Uninstalling [If you did the automatic way]
+
+Remove the line from `plugins.ini`, delete the elf from `/data/GoldHEN/plugins`, then reboot once. Yes, rebooting it resets the memory completely.
+
+== Uninstalling [For manual way]
+
+Just reboot your console. That's all you got to do.
+
+== Mirrors
+
+I have two mirrors hosted on:
+
+* https://github.com/zushi-grw0/opensense[github]
+* https://forge.blitzw.in/zushi/opensense[gitzwing]
+
+*PLEASE, PLEASE!!!! do not send pr’s to these mirrors send these to my main https://codeberg.org/zushi/opensense[codeberg] repo*
+
+if you wanna make a issue thats fine but i may not see them quickly tho! so i would suggest you to use https://codeberg.org/zushi/opensense[codeberg] for issues too!
+
+== Credits
+
+* https://github.com/Diramix[Diram1x], the bluetooth allowlist patching and DualSense over BT research
+* https://github.com/ChiricoG/OneFamily[ChiricoG's OneFamily], kernel allowlist technique and the `/dev/bt` ioctls
+* https://github.com/torvalds/linux/blob/master/drivers/hid/hid-playstation.c[Linux's hid-playstation.c file]
+* https://github.com/shadps4-emu/shadPS4[shadPS4], the real ScePadData field name.
+* https://github.com/ps4-payload-dev/sdk[ps4-payload-dev/sdk], the idea behind the `make send` target
+* https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain[OpenOrbis PS4 Toolchain]
+* https://github.com/GoldHEN/GoldHEN[GoldHEN]
+* https://www.freebsd.org/[FreeBSD Project]
+
+== What i will support/add
+
+* Headset jack support [Attempted for 13 days... i failed.]
+* Multicontroller support [I bought two more DualSense controllers for this!]
+* DualSense Edge
+* Debug build [with a ton of logging] [klog]
+
+== What i cannot support
+
+* USB support.
+* Possibly Headset jack support [If i fail again]
+
+== FAQ
+
+. *"Ah your porting drivers?"* +
+  Answer: No. It is a userspace payload. It patches several VID/PID entries in the kernel Bluetooth allowlist, opens `/dev/bt`, decodes DualSense HID reports, and inserts the state into a virtual DualShock 4 pad. It uses the pad path the console already has.
+. *"Can I use a USB cable?"* +
+  Answer: Bluetooth only. USB support is not planned, now or later.
+. *"Does my DualSense Edge work?"* +
+  Answer: I haven't tested it. I don't own a DualSense Edge, so I can't say anything.
+. *"Can I use two or more controllers?"* +
+  Answer: One controller at a time. Multicontroller support is on the list.
+. *"Does it change my console permanently?"* +
+  Answer: The allowlist patch lives in kernel memory and lasts until reboot, so no.
+
+== License
+
+opensense is licensed under the 0BSD license, see link:./LICENSE[LICENSE].

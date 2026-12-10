@@ -1,0 +1,91 @@
+= Changelog
+
+*I thought hmmm, I should add a Changelog because I have been doing deep into PlayStation 4 hacking +
+So I added a Changelog. Now all notable changes to this project will be documented in this file.*
+
+== 2026.11.28 [commit: `e1f1350768` & `f0159fd27d`]
+
+=== Added
+
+* Debug Build. [`e1f1350768`]
+
+=== Removed
+
+* Nothing
+
+=== Changed
+
+* Added `dbg()` and `DBG_ONCE` under the `DEBUG` build, so normal builds won't get the logging. [`e1f1350768`]
+* Switched to `os_dlsym` resolution after the direct `sceKernelDebugOutText` call linked through PLT and crashed. [`e1f1350768`]
+* Added one shot flags so the same failure doesn't flood klog. [`e1f1350768`]
+* `vpad add` now logs only on failure with a one shot flag. [`e1f1350768`]
+* Separated DualSense CRC and decode into `dualsense.c`. [`f0159fd27d`]
+* Separated virtual pad code into `vpad.c`. [`f0159fd27d`]
+
+== 2026.11.26 thru 2026.11.27 [commit: `0b59ea6dd6`]
+
+=== Added
+
+* Happy Thanksgiving!
+* Real DualSense touch decode and Y scaling
+* Add VID cluster selection for the kernel allowlist
+* Add nonblocking PlayStation button pulse with timed release
+* Add output rearm 500 ms after input stops
+* Add a CRC32 (32bit Cyclic Redundancy Check) table for Bluetooth reports
+* Formatting `.clang-format`
+* `os_vpad_pump()` sends the release later without sleeping, so Bluetooth and rumble polling keep running.
+
+=== Changed
+
+* Update the comments
+* Rumble polling from 25 Hz to 50 Hz [In my opinion it feels a bit better now]
+* Exit `_start` with syscall 1 [system call 1] instead of returning
+* Update the notifications:
+** Virtual pad init failed: "OpenSense, Virtual pad init failed, reboot your console"
+** Daemon ready: "OpenSense daemon is ready, connect your Dualsense Controller."
+** Bluetooth off: "OpenSense daemon is not on? please turn on bluetooth"
+* Require a non `NULL` RGB array for lightbar color
+* Add some optimizations for the PlayStation 4's AMD Jaguar CPU:
+  `-O2 -mtune=btver2 -Wall`. The `-mtune=btver2` flag tells the compiler to tune instructions for the PS4's AMD Jaguar CPU.
+  This does not enable new instructions unlike `-march=btver2`.
+* CRC table replaces the 8bit loop with one lookup per byte. It is the same CRC, does less work per byte, and should be faster. [haven't tested]
+* PS pulse is a fake press and release when the virtual pad opens
+
+=== Removed
+
+* Remove the kernel allowlist restore and shutdown path so the patch stays until reboot
+* Remove the single-instance PID lock
+* Remove the read-length check in the Bluetooth poll loop
+
+=== Fixed
+
+* Touch fallback to `(960,470)` when no fingers are reported
+* Set neutral quaternion and accelerometer defaults
+
+== 2026-11-14 [commit: `e3e3ad1d26` and `8c63494a04`]
+
+=== Added
+
+* Comments to clarify the libc stub, link stub for the dynamic TLS helper, `open(2)`, `read(2)`, `write(2)`, `close(2)`, `mkdir(2)`, `ioctl(2)`. [commit: `e3e3ad1d26`]
+* Tested 14.02, added `.rej` and `.orig` files for .gitignore, added What i MAY won't support. [commit: `8c63494a04`]
+
+== 2026-11-10 [commit: `d2e9dcf177`]
+
+=== Added
+
+* Lightbar support
+* Add `dumps/` to `.gitignore`
+* Add `bt_send_output()` to build and send output reports
+* Add an output-ready handshake that sends a zeroed output report first
+* Scale lightbar color by 4 with a 255 cap
+
+=== Changed
+
+* Move the output CRC into `bt_send_output()`
+* Force an output report when output is not ready
+
+== 2026-11-08 [commit: `566735524a`]
+
+=== Added
+
+* Released source code to the public.
