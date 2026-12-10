@@ -52,9 +52,32 @@ void dbg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
             dbg(__VA_ARGS__); \
         }                     \
     } while (0)
+// log at most `max` times, counter is a static int
+#define DBG_N(counter, max, ...)  \
+    do                            \
+    {                             \
+        if ((counter) < (max))    \
+        {                         \
+            (counter)++;          \
+            dbg(__VA_ARGS__);     \
+        }                         \
+    } while (0)
+// same, but also pops an on-screen notification
+#define DIAG_N(counter, max, ...)  \
+    do                             \
+    {                              \
+        if ((counter) < (max))     \
+        {                          \
+            (counter)++;           \
+            dbg(__VA_ARGS__);      \
+            os_notify(__VA_ARGS__); \
+        }                          \
+    } while (0)
 #else
 #define dbg(...) ((void)0)
 #define DBG_ONCE(flag, ...) ((void)0)
+#define DBG_N(counter, max, ...) ((void)0)
+#define DIAG_N(counter, max, ...) ((void)0)
 #endif
 typedef struct
 {

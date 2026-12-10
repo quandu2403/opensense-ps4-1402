@@ -22,6 +22,24 @@ static bool s_dbg_bt_kevent;
 static bool s_dbg_bt_mask;
 static bool s_dbg_bt_patch;
 static bool s_dbg_bt_register;
+// diag counters [phase1-diag]
+static int s_diag_read;
+static int s_diag_ev_other;
+static int s_diag_report;
+static int s_diag_fmt;
+static int s_diag_vpad;
+static int s_diag_first_input;
+static int s_diag_ev_all;
+static int s_diag_ev20;
+static int s_diag_gap;
+static int s_diag_noout;
+static int s_diag_resume;
+// link quality stats, dumped every 5 s [phase1-diag3]
+static uint64_t s_st_t0;
+static uint64_t s_st_events;
+static uint64_t s_st_reports;
+static uint64_t s_st_maxgap_us;
+static uint32_t s_st_softgaps;
 #endif
 #define BT_IOCTL_REGISTER 0x8004622Bul // 0x2B: Put this on the bluetooth event listener
 #define BT_IOCTL_GET_REPORT 0x80206233ul // 0x33: Fetch input report
@@ -101,11 +119,31 @@ handle_report(const uint8_t *report, size_t length)
         data_len = sizeof(simple);
     }
     else
+    {
+        DIAG_N(s_diag_fmt, 3, "OpenSense diag: unknown report len=%u id=0x%02x",
+            (unsigned)length, length ? report[0] : 0);
         return;
+    }
     if ((data[7] & 0x0F) > 8)
         return;
+    DIAG_N(s_diag_first_input, 1, "OpenSense diag: first DualSense input (len=%u)",
+        (unsigned)length);
 
     uint64_t now = os_time_us();
+
+#ifdef DEBUG
+    if (s_bt_connected && s_last_input_us)
+    {
+        uint64_t g = now - s_last_input_us;
+
+        if (g > s_st_maxgap_us)
+            s_st_maxgap_us = g;
+        if (g > 300000ull)
+            DIAG_N(s_diag_resume, 10, "OpenSense diag: input resumed after %llu ms gap",
+                (unsigned long long)(g / 1000));
+    }
+    s_st_reports++;
+#endif
 
     if (!s_bt_connected || now - s_last_input_us > OUTPUT_REARM_US)
     {
@@ -118,7 +156,12 @@ handle_report(const uint8_t *report, size_t length)
 
     os_ds_decode(data, data_len, &pad);
     if (!os_vpad_is_open())
-        os_vpad_open();
+    {
+        int vrc = os_vpad_open();
+
+        DIAG_N(s_diag_vpad, 3, "OpenSense diag: vpad open rc=%d", vrc);
+        (void)vrc;
+    }
     os_vpad_send_at(&pad, now);
 }
 
@@ -234,10 +277,16 @@ os_bt_poll(void)
                     blank.rightStick.y = 128;
 
                     s_gap_neutral = true;
+#ifdef DEBUG
+                    s_st_softgaps++;
+#endif
                     os_vpad_send_at(&blank, now);
                 }
                 if (gap > BT_GAP_HARD_US)
                 {
+                    DIAG_N(s_diag_gap, 3,
+                        "OpenSense diag: no input for %llu ms, closing vpad",
+                        (unsigned long long)(gap / 1000));
                     s_bt_connected = false;
                     s_bt_address = 0;
                     os_vpad_close();
@@ -247,6 +296,8 @@ os_bt_poll(void)
         }
 
         long count = os_read(s_bt_fd, buffer, sizeof(buffer));
+        DBG_N(s_diag_read, 40, "bt read count=%ld first_ev=0x%02x", count,
+            count > 0 ? buffer[0] : 0);
         if (count <= 0)
             break;
         // 16 bytes each record... first byte is the event type
@@ -259,8 +310,12 @@ os_bt_poll(void)
             uint8_t report[80];
             long result;
 
+#ifdef DEBUG
+            s_st_events++;
+#endif
             if (ev_type < BT_EVENT_FIRST || ev_type > BT_EVENT_LAST)
             {
+                DIAG_N(s_diag_ev_other, 5, "OpenSense diag: bt event 0x%02x (ignored)", ev_type);
                 continue;
             }
 
@@ -273,6 +328,15 @@ os_bt_poll(void)
             req.capacity = sizeof(report);
 
             result = os_ioctl(s_bt_fd, BT_IOCTL_GET_REPORT, &req);
+            DIAG_N(s_diag_report, 3,
+                "OpenSense diag: ev=0x%02x get rc=%ld b0=0x%02x b1=0x%02x b2=0x%02x",
+                ev_type, result, report[0], report[1], report[2]);
+            DBG_N(s_diag_ev_all, 40,
+                "bt ev=0x%02x addr=0x%llx get rc=%ld b0=0x%02x b1=0x%02x b2=0x%02x b3=0x%02x",
+                ev_type, (unsigned long long)address, result, report[0], report[1],
+                report[2], report[3]);
+            if (ev_type == 0x20)
+                DIAG_N(s_diag_ev20, 3, "OpenSense diag: bt event 0x20 get rc=%ld", result);
             if (result <= 0)
                 DBG_ONCE(s_dbg_get,
                     "bt get rc=%ld ev=0x%02x addr=0x%llx", result, ev_type,
@@ -333,6 +397,14 @@ os_bt_send_rumble(uint8_t large, uint8_t small, const uint8_t color[3])
     {
         return;
     }
+#ifdef OS_DIAG_NO_OUTPUT
+    // diag build: never send output reports, to test whether they drop the link
+    DIAG_N(s_diag_noout, 1, "OpenSense diag: output disabled (rumble/led skipped)");
+    (void)large;
+    (void)small;
+    (void)color;
+    return;
+#endif
     if (!s_output_ready)
     {
         memset(out, 0, sizeof(out));
@@ -366,6 +438,66 @@ os_bt_connected(void)
     return s_bt_connected;
 }
 
+/*
+ * single instance handoff: each instance writes its own id into RUN_FILE at start.
+ * every second an instance re-reads it; if another (newer) instance wrote a
+ * different id, this one releases the vpad and /dev/bt and goes idle,
+ * so a new build can be sent over 9090 without rebooting.
+ * only file touched: /data/GoldHEN/plugins/opensense.run
+ */
+#define RUN_FILE "/data/GoldHEN/plugins/opensense.run"
+#define OS_O_RDONLY 0x0000
+#define OS_O_WRONLY 0x0001
+#define OS_O_CREAT 0x0200
+#define OS_O_TRUNC 0x0400
+#define HANDOFF_CHECK_US 1000000ull
+
+static uint64_t s_instance_id;
+
+static void
+handoff_claim(void)
+{
+    int fd;
+
+    s_instance_id = os_time_us() | 1; // never 0
+    fd = os_open(RUN_FILE, OS_O_WRONLY | OS_O_CREAT | OS_O_TRUNC, 0666);
+    if (fd < 0)
+    {
+        dbg("handoff claim open rc=%d", fd);
+        return;
+    }
+    os_write(fd, &s_instance_id, sizeof(s_instance_id));
+    os_close(fd);
+}
+
+// true when a newer instance has taken over
+static bool
+handoff_superseded(void)
+{
+    uint64_t id = 0;
+    int fd = os_open(RUN_FILE, OS_O_RDONLY, 0);
+
+    if (fd < 0)
+        return false;
+    if (os_read(fd, &id, sizeof(id)) != (int)sizeof(id))
+        id = 0;
+    os_close(fd);
+    return id != 0 && id != s_instance_id;
+}
+
+static void
+handoff_release_and_idle(void)
+{
+    os_notify("OpenSense: newer instance started, this one is stopping");
+    os_vpad_close();
+    close_transport();
+    s_bt_connected = false;
+    s_bt_address = 0;
+    // park forever instead of exiting, so the host process is left alone
+    for (;;)
+        os_usleep(3600u * 1000000u);
+}
+
 int
 main(void)
 {
@@ -378,11 +510,21 @@ main(void)
     bool bt_ok;
 
     os_kernel_init();
+    dbg("opensense DEBUG start");
+
+    // take over from any older instance, give it time to let go of /dev/bt
+    handoff_claim();
+    os_usleep(1500000u);
+    uint64_t last_handoff_check_us = os_time_us();
 
     if (os_vpad_init() != 0)
     {
         os_notify("OpenSense, Virtual pad init failed, reboot your console");
     }
+#ifdef DEBUG
+    else
+        os_notify("OpenSense diag: vpad init ok (DEBUG build)");
+#endif
 
     {
         int bt_rc = os_bt_init();
@@ -400,6 +542,29 @@ main(void)
     for (;;)
     {
         uint64_t now = os_time_us();
+
+        if (now - last_handoff_check_us >= HANDOFF_CHECK_US)
+        {
+            last_handoff_check_us = now;
+            if (handoff_superseded())
+                handoff_release_and_idle();
+        }
+#ifdef DEBUG
+        if (!s_st_t0)
+            s_st_t0 = now;
+        if (now - s_st_t0 >= 5000000ull)
+        {
+            dbg("stats 5s: events=%llu reports=%llu maxgap=%llums softgaps=%u connected=%d vpad=%d",
+                (unsigned long long)s_st_events, (unsigned long long)s_st_reports,
+                (unsigned long long)(s_st_maxgap_us / 1000), s_st_softgaps,
+                (int)s_bt_connected, (int)os_vpad_is_open());
+            s_st_t0 = now;
+            s_st_events = 0;
+            s_st_reports = 0;
+            s_st_maxgap_us = 0;
+            s_st_softgaps = 0;
+        }
+#endif
 
         if (bt_ok)
             os_bt_poll();
