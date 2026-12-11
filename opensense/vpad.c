@@ -558,6 +558,21 @@ os_vpad_get_rumble_slot(int slot, uint8_t *large, uint8_t *small, uint8_t color[
         DBG_ONCE(s_dbg_rumble, "rumble get slot=%d rc=%d", slot, rc);
         return -1;
     }
+#ifdef DEBUG
+    {
+        static uint8_t s_last_setting[OS_MAX_PADS][16];
+        static int s_setting_logs;
+        if (memcmp(s_last_setting[slot], setting, 16) != 0 && s_setting_logs < 120)
+        {
+            s_setting_logs++;
+            memcpy(s_last_setting[slot], setting, 16);
+            dbg("P%d vpad setting %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+                slot + 1, setting[0], setting[1], setting[2], setting[3], setting[4], setting[5],
+                setting[6], setting[7], setting[8], setting[9], setting[10], setting[11],
+                setting[12], setting[13], setting[14], setting[15]);
+        }
+    }
+#endif
     *large = setting[3];
     *small = setting[4];
     color[0] = setting[5];

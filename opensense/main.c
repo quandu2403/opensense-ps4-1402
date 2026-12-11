@@ -8,6 +8,12 @@
 #define BT_AWAY_GRACE_US 60000000ull  // 60 s grace -> hold P1..P4 slot across range drop / power cycle
 #define BT_POLL_TIMEOUT_MS 4
 #define RUMBLE_POLL_US 20000ull       // 50 Hz rumble & lightbar poll
+#define OUTPUT_MIN_GAP_US 120000ull   // pace BT output: /dev/bt refuses bursts with 0x802F3707
+#define OUTPUT_BACKOFF_US 400000ull   // wait after a refused output before retrying
+#define OUTPUT_MAX_REFUSALS 12u       // consecutive refusals before giving up on output
+#define BAT_STABLE_US 5000000ull      // battery state must hold 5 s before notifying
+#define BAT_NOTIFY_GAP_US 120000000ull // at most one battery notice per 2 min
+#define RUMBLE_MIN_LEVEL 64u // below ~25% a DS4 motor barely spins; DualSense haptics would buzz
 #define OUTPUT_KEEPALIVE_US 500000ull // 500 ms BT output keep-alive when capacity=78
 #define RUMBLE_STUCK_CUTOFF_US 4000000ull
 #define STATUS_WRITE_INTERVAL_US 30000000ull
@@ -60,6 +66,15 @@ static uint64_t s_st_t0;
 #endif
 static uint64_t s_st_events;
 static uint64_t s_st_reports;
+static uint32_t s_st_ev20;
+static uint32_t s_st_cappatch;
+static uint32_t s_st_out_ok;
+static uint32_t s_st_out_err;
+static int s_diag_btn;
+static int s_diag_bat;
+static int s_diag_refuse;
+static int s_diag_rumble_send;
+static uint32_t s_diag_last_btn = 0xFFFFFFFFu;
 static uint64_t s_st_maxgap_us;
 static uint32_t s_st_softgaps;
 #endif
@@ -114,6 +129,10 @@ typedef struct
     uint8_t stop_retries;
     uint8_t output_err_streak;
     uint8_t last_notified_bat_state;
+    uint8_t bat_pending_state;
+    uint64_t bat_pending_since_us;
+    uint64_t last_bat_notify_us;
+    uint64_t output_backoff_until_us;
     bool connected;
     bool away;
     bool extended_mode;
@@ -122,6 +141,7 @@ typedef struct
     bool output_ready;
     bool output_force;
     bool output_disabled;
+    bool output_rejected; // /dev/bt refused an output report; stay input-only until a fresh link
     bool notified_ext;
     bool notified_basic;
     bool notified_low15;
@@ -395,6 +415,14 @@ prepare_pad_output_mode(int slot, OsBtPad *p)
     if (p->cap_patched)
         return;
     p->cap_attempted = true;
+    if (p->output_rejected)
+    {
+        p->output_disabled = true;
+        return;
+    }
+#ifdef DEBUG
+    s_st_cappatch++;
+#endif
     rc = os_cap_patch(p->address, &p->orig_capacity, &p->cap_ctx_off, &p->cap_link_off);
     if (rc == 0)
     {
@@ -430,15 +458,29 @@ check_battery_notifications(int slot, OsBtPad *p, uint64_t now)
     {
         p->notified_ext = true;
         p->last_notified_bat_state = p->ds.battery_state;
+        p->bat_pending_state = p->ds.battery_state;
+        p->bat_pending_since_us = now;
+        p->last_bat_notify_us = now;
         os_notify("OpenSense: DualSense P%d ready (Battery %u%%, %s)",
             slot + 1, (unsigned)p->ds.battery_pct, battery_state_str(p->ds.battery_state));
         write_status_file(now);
         return;
     }
 
-    if (p->ds.battery_state != p->last_notified_bat_state)
+    if (p->ds.battery_state != p->bat_pending_state)
+    {
+        p->bat_pending_state = p->ds.battery_state;
+        p->bat_pending_since_us = now;
+        DBG_N(s_diag_bat, 20, "P%d battery state %u pct %u", slot + 1,
+            (unsigned)p->ds.battery_state, (unsigned)p->ds.battery_pct);
+    }
+
+    if (p->ds.battery_state != p->last_notified_bat_state &&
+        now - p->bat_pending_since_us >= BAT_STABLE_US &&
+        (p->last_bat_notify_us == 0 || now - p->last_bat_notify_us >= BAT_NOTIFY_GAP_US))
     {
         p->last_notified_bat_state = p->ds.battery_state;
+        p->last_bat_notify_us = now;
         if (p->ds.battery_state == 1u)
             os_notify("OpenSense: DualSense P%d charging (%u%%)",
                 slot + 1, (unsigned)p->ds.battery_pct);
@@ -447,7 +489,7 @@ check_battery_notifications(int slot, OsBtPad *p, uint64_t now)
         write_status_file(now);
     }
 
-    if (p->ds.battery_state == 0u)
+    if (p->ds.battery_state == 0u && now - p->bat_pending_since_us >= BAT_STABLE_US)
     {
         if (p->ds.battery_pct <= 5u && !p->notified_low5)
         {
@@ -576,6 +618,16 @@ handle_report_for_address(uint64_t address, const uint8_t *report, size_t length
         p->extended_mode = true;
 
     os_ds_decode_ex(&p->ds, data, data_len, now, &pad);
+#ifdef DEBUG
+    if (pad.buttons != s_diag_last_btn)
+    {
+        s_diag_last_btn = pad.buttons;
+        DBG_N(s_diag_btn, 60, "P%d btn=0x%08x lx=%u ly=%u rx=%u ry=%u l2=%u r2=%u len=%u raw7=0x%02x raw8=0x%02x raw9=0x%02x",
+            slot + 1, pad.buttons, pad.leftStick.x, pad.leftStick.y,
+            pad.rightStick.x, pad.rightStick.y, pad.analogButtons.l2,
+            pad.analogButtons.r2, (unsigned)data_len, data[7], data[8], data[9]);
+    }
+#endif
     if (!os_vpad_is_open_slot(slot))
     {
         int vrc = os_vpad_open_slot(slot);
@@ -785,9 +837,15 @@ os_bt_poll(void)
             for (unsigned i = 0; i < 8; i++)
                 address |= ((uint64_t)buffer[pos + 8 + i]) << (8 * i);
 
-            // fresh link establishment (0x18/0x19) or disconnect/drop (0x20)
-            // resets kernel link capacity back to 22 on the next connection
-            if (ev_type == 0x18 || ev_type == 0x19 || ev_type == 0x20)
+#ifdef DEBUG
+            if (ev_type == 0x20)
+                s_st_ev20++;
+#endif
+            // only a fresh link (0x18/0x19) resets output state. On FW 14.02
+            // event 0x20 still carries a normal 78-byte input report and shows up
+            // right after a refused output; treating it as a reconnect caused a
+            // re-patch + re-send loop (~7/s) in v0.2.0-test2.
+            if (ev_type == 0x18 || ev_type == 0x19)
             {
                 int existing = pad_find_slot(address);
                 if (existing >= 0)
@@ -798,6 +856,7 @@ os_bt_poll(void)
                     s_pads[existing].output_force = true;
                     s_pads[existing].output_err_streak = 0;
                     s_pads[existing].extended_mode = false;
+                    s_pads[existing].output_rejected = false;
                 }
             }
 
@@ -860,6 +919,12 @@ bt_send_output_addr(uint64_t address, uint8_t *out, long *out_raw_rc)
     out_rc = os_ioctl(s_bt_fd, BT_IOCTL_SEND_REPORT, &req);
     if (out_raw_rc)
         *out_raw_rc = out_rc;
+#ifdef DEBUG
+    if (out_rc < 0)
+        s_st_out_err++;
+    else
+        s_st_out_ok++;
+#endif
     if (out_rc < 0)
     {
         DBG_ONCE(s_dbg_output, "bt output rc=%ld (0x%lx)", out_rc, (unsigned long)out_rc);
@@ -914,24 +979,33 @@ os_bt_send_rumble_slot(int slot, uint8_t large, uint8_t small, const uint8_t col
                 p->output_ready = true;
                 p->output_err_streak = 0;
             }
-            else if ((uint32_t)raw_rc == BT_ERR_CAPACITY_REJECTED ||
-                (uint32_t)(-raw_rc) == BT_ERR_CAPACITY_REJECTED ||
-                ++p->output_err_streak >= 3u)
+            else if (++p->output_err_streak < OUTPUT_MAX_REFUSALS)
+            {
+                // transient refusal (0x802F3707 = busy): back off and retry later
+                p->output_backoff_until_us = os_time_us() + OUTPUT_BACKOFF_US;
+                p->output_force = true;
+                DBG_N(s_diag_refuse, 20, "P%d output refused rc=0x%lx streak=%u, backing off",
+                    slot + 1, (unsigned long)raw_rc, (unsigned)p->output_err_streak);
+            }
+            else
             {
                 if (p->cap_patched && p->orig_capacity)
                     os_cap_restore(p->address, p->orig_capacity);
                 p->cap_patched = false;
                 p->output_disabled = true;
+                p->output_rejected = true;
                 p->output_force = false;
+                dbg("P%d first output refused rc=0x%lx, input-only until next fresh link",
+                    slot + 1, (unsigned long)raw_rc);
             }
             return;
         }
 
         if (color && (color[0] || color[1] || color[2]))
         {
-            r = color[0] > 63 ? 255 : (uint8_t)(color[0] * 4);
-            g = color[1] > 63 ? 255 : (uint8_t)(color[1] * 4);
-            b = color[2] > 63 ? 255 : (uint8_t)(color[2] * 4);
+            r = color[0];
+            g = color[1];
+            b = color[2];
             p->last_color[0] = r;
             p->last_color[1] = g;
             p->last_color[2] = b;
@@ -961,15 +1035,24 @@ os_bt_send_rumble_slot(int slot, uint8_t large, uint8_t small, const uint8_t col
             p->output_force = false;
             p->output_err_streak = 0;
         }
-        else if ((uint32_t)raw_rc == BT_ERR_CAPACITY_REJECTED ||
-            (uint32_t)(-raw_rc) == BT_ERR_CAPACITY_REJECTED ||
-            ++p->output_err_streak >= 3u)
+        else if (++p->output_err_streak < OUTPUT_MAX_REFUSALS)
+        {
+            // transient refusal (0x802F3707 = busy): back off and retry later
+            p->output_backoff_until_us = os_time_us() + OUTPUT_BACKOFF_US;
+            p->output_force = true;
+            DBG_N(s_diag_refuse, 20, "P%d output refused rc=0x%lx streak=%u, backing off",
+                slot + 1, (unsigned long)raw_rc, (unsigned)p->output_err_streak);
+        }
+        else
         {
             if (p->cap_patched && p->orig_capacity)
                 os_cap_restore(p->address, p->orig_capacity);
             p->cap_patched = false;
             p->output_disabled = true;
+            p->output_rejected = true;
             p->output_force = false;
+            dbg("P%d output refused rc=0x%lx, input-only until next fresh link",
+                slot + 1, (unsigned long)raw_rc);
         }
     }
 #endif
@@ -1006,6 +1089,14 @@ poll_rumble_and_keepalive_all(uint64_t now)
         if (!p->connected || !p->address)
             continue;
 
+        // pace output: never two reports closer than OUTPUT_MIN_GAP_US, and
+        // respect the back-off after a refusal. Skipped changes are retried
+        // next tick because last_large/last_small only update on send.
+        if (p->last_output_us && now - p->last_output_us < OUTPUT_MIN_GAP_US)
+            continue;
+        if (p->output_backoff_until_us && now < p->output_backoff_until_us)
+            continue;
+
         if (os_vpad_get_rumble_slot(i, &large, &small, color) == 0)
         {
             if (large != p->last_raw_large || small != p->last_raw_small)
@@ -1014,6 +1105,12 @@ poll_rumble_and_keepalive_all(uint64_t now)
                 p->last_raw_small = small;
                 p->last_rumble_change_us = now;
             }
+            // mimic DS4 motor dead zone so light UI ticks (e.g. FC 27 menu tab
+            // switch sends 0x33/0x33) do not make the DualSense haptics buzz
+            if (large < RUMBLE_MIN_LEVEL)
+                large = 0;
+            if (small < RUMBLE_MIN_LEVEL)
+                small = 0;
             if ((large || small) && p->last_rumble_change_us != 0 &&
                 now - p->last_rumble_change_us >= RUMBLE_STUCK_CUTOFF_US)
             {
@@ -1023,9 +1120,9 @@ poll_rumble_and_keepalive_all(uint64_t now)
 
             rumble_changed = (large != p->last_large) || (small != p->last_small);
             color_changed = (color[0] || color[1] || color[2]) &&
-                ((color[0] > 63 ? 255 : (uint8_t)(color[0] * 4)) != p->last_color[0] ||
-                 (color[1] > 63 ? 255 : (uint8_t)(color[1] * 4)) != p->last_color[1] ||
-                 (color[2] > 63 ? 255 : (uint8_t)(color[2] * 4)) != p->last_color[2]);
+                ((color[0]) != p->last_color[0] ||
+                 (color[1]) != p->last_color[1] ||
+                 (color[2]) != p->last_color[2]);
 
             if (large || small)
                 p->stop_retries = 0;
@@ -1062,6 +1159,10 @@ poll_rumble_and_keepalive_all(uint64_t now)
 
             if (should_send)
             {
+                if (large || small || p->last_large || p->last_small)
+                    DBG_N(s_diag_rumble_send, 120, "P%d send rumble large=%u small=%u raw=%u/%u force=%d btn=0x%08x",
+                    i + 1, large, small, p->last_raw_large, p->last_raw_small,
+                    (int)p->output_force, s_diag_last_btn);
                 p->last_large = large;
                 p->last_small = small;
                 p->last_rumble_us = now;
@@ -1261,10 +1362,14 @@ main(void)
                 if (os_vpad_is_open_slot(i))
                     open_vpads++;
             }
-            dbg("stats 5s: events=%llu reports=%llu maxgap=%llums softgaps=%u pads=%d vpads=%d",
+            dbg("stats 5s: events=%llu reports=%llu maxgap=%llums softgaps=%u pads=%d vpads=%d ev20=%u cappatch=%u out_ok=%u out_err=%u",
                 (unsigned long long)s_st_events, (unsigned long long)s_st_reports,
                 (unsigned long long)(s_st_maxgap_us / 1000), s_st_softgaps,
-                active_pads, open_vpads);
+                active_pads, open_vpads, s_st_ev20, s_st_cappatch, s_st_out_ok, s_st_out_err);
+            s_st_ev20 = 0;
+            s_st_cappatch = 0;
+            s_st_out_ok = 0;
+            s_st_out_err = 0;
             s_st_t0 = now;
             s_st_events = 0;
             s_st_reports = 0;

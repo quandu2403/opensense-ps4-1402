@@ -8,6 +8,7 @@ param(
     [Parameter(Mandatory)][string]$Ip,
     [Parameter(Mandatory)][string]$File,
     [int]$Port = 9090,
+    [int]$AlivePort = 2121,
     [int]$PollSeconds = 5
 )
 $ErrorActionPreference = "Stop"
@@ -33,14 +34,20 @@ $sentForCurrentBoot = $false
 $offlineStreak = 0
 
 while ($true) {
-    $up = Test-TcpOpen -TargetIp $Ip -TargetPort $Port
+    # Probe GoldHEN's FTP port for liveness: an empty connect to the payload
+    # port makes GoldHEN log "Error handling payload" every poll.
+    $up = Test-TcpOpen -TargetIp $Ip -TargetPort $AlivePort
     if ($up) {
         $offlineStreak = 0
         if (-not $sentForCurrentBoot) {
-            Start-Sleep -Seconds 2
-            & $SendScript -Ip $Ip -Port $Port -File $ElfPath
-            $sentForCurrentBoot = $true
-            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Payload sent. Waiting for next PS4 reboot..."
+            Start-Sleep -Seconds 3
+            try {
+                & $SendScript -Ip $Ip -Port $Port -File $ElfPath
+                $sentForCurrentBoot = $true
+                Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Payload sent. Waiting for next PS4 reboot..."
+            } catch {
+                Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Send failed: $($_.Exception.Message); retrying"
+            }
         }
     } else {
         $offlineStreak++
